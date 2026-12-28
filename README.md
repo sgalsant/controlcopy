@@ -1,4 +1,4 @@
-# winrobocopy
+# ControlCopy
 
 Una ventana sencilla para copiar carpetas grandes en Windows sin escribir comandos. Está pensada sobre todo para pasar muchos gigas de OneDrive al ordenador o a un disco externo: se puede pausar, cerrar y continuar otro día.
 
@@ -7,13 +7,13 @@ Copia de dos formas:
 - **Desde este ordenador**, con **robocopy**, que ya viene con Windows.
 - **Directamente de la nube de OneDrive**, con [**rclone**](https://rclone.org), sin ocupar espacio en la carpeta local de OneDrive.
 
-![Ventana de winrobocopy durante una copia](captura.png)
+![Ventana de ControlCopy durante una copia](captura.png)
 
 > **Estado: en pruebas.** Se ha probado en Wine con simuladores de robocopy y de OneDrive, todavía no en un Windows real ni con una cuenta de OneDrive. Haz primero una prueba con una carpeta pequeña.
 
 ## Descargar y abrir
 
-1. Abre [`winrobocopy.cmd`](winrobocopy.cmd) y pulsa **Download raw file** (el icono de descarga).
+1. Abre [`controlcopy.cmd`](controlcopy.cmd) y pulsa **Download raw file** (el icono de descarga).
 2. Haz doble clic en el archivo descargado.
 3. Si Windows avisa de que no lo reconoce, pulsa **Más información → Ejecutar de todas formas**.
 
@@ -72,14 +72,14 @@ El programa descarga rclone de su [página oficial en GitHub](https://github.com
 
 ## Archivos que guarda
 
-En `%LOCALAPPDATA%\winrobocopy`:
+En `%LOCALAPPDATA%\ControlCopy`:
 
 - `config.json`: las últimas carpetas elegidas.
 - `registro.txt`: el detalle de la última copia o verificación.
 - `rclone-v1.76.1.exe`: solo si has copiado de la nube.
 - `rclone.conf`: la sesión de OneDrive. **No compartas este archivo.** Se borra con **Desconectar**.
 
-Para desinstalarlo, borra esa carpeta y `winrobocopy.cmd`. Para retirar el permiso de rclone, hazlo desde tu cuenta de Microsoft, en las aplicaciones con acceso.
+Para desinstalarlo, borra esa carpeta y `controlcopy.cmd`. Para retirar el permiso de rclone, hazlo desde tu cuenta de Microsoft, en las aplicaciones con acceso.
 
 ## Créditos
 
