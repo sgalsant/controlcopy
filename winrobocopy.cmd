@@ -1,6 +1,7 @@
 @echo off
-rem  winrobocopy: ventana para copiar carpetas con robocopy (incluido en Windows).
-rem  Doble clic para abrirla. No instala nada y no borra archivos.
+rem  winrobocopy: ventana para copiar carpetas con robocopy (incluido en Windows)
+rem  o directamente desde la nube de OneDrive con rclone (se descarga solo si lo usas).
+rem  Doble clic para abrirla. No borra archivos.
 set "WINROBOCOPY_SELF=%~f0"
 start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -Command "$t=[IO.File]::ReadAllText($env:WINROBOCOPY_SELF); Invoke-Expression $t.Substring($t.LastIndexOf('#=INICIO=#'))"
 exit /b
@@ -135,6 +136,48 @@ function Read-Line($st, [string]$line) {
     return $true
 }
 
+# Carpeta de la nube: "Fotos/2024". Vacio = todo OneDrive.
+function Get-CloudPath([string]$p) { return $p.Trim().Trim('"').Replace('\', '/').Trim('/').Trim() }
+
+# Interpreta una linea del registro JSON de rclone. Devuelve el texto para el registro, o $null.
+function Read-CloudLine($st, [string]$line) {
+    if (-not $line.Trim()) { return $null }
+    try { $j = ConvertFrom-Json $line } catch { return $line.Trim() }
+    if ($j.stats) { $st.Stats = $j.stats; return $null }
+    $text = [string]$j.msg
+    if ($text -like 'Checks finished*') { $st.Checked = $true }
+    if ($text -match '^(\d+) hashes could not be checked') { $st.NoHash = [int]$Matches[1] }
+    if ($j.objectType -notlike '*.Fs' -and $j.object) { $text = "$($j.object): $text" }
+    if ($j.level -eq 'error' -or $j.level -eq 'critical') {
+        $st.LastError = $text
+        if ($text -match 'not enough space|no space left|remaining disk space') { $st.Full = $true }
+        if ($text -match "invalid_grant|couldn't fetch token|empty token|InvalidAuthenticationToken|token expired") { $st.Auth = $true }
+        if ($text -match 'dial tcp|no such host|timeout|connection (was|reset|refused)|forcibly closed|unreachable|TLS handshake|unexpected EOF') { $st.Net = $true }
+    }
+    return "$($j.level): $text"
+}
+
+# Resume el resultado de "rclone check --combined"
+function Read-Combined([string]$file) {
+    $c = @{ Same = 0; Missing = 0; Different = 0; Unread = 0; Live = 0; List = (New-Object Collections.ArrayList) }
+    if (-not (Test-Path -LiteralPath $file)) { return $c }
+    foreach ($l in [IO.File]::ReadLines($file)) {
+        if ($l.Length -lt 3) { continue }
+        $name = $l.Substring(2)
+        switch ($l[0]) {
+            '=' { $c.Same++ }
+            '+' { $c.Missing++; [void]$c.List.Add("Falta: $name") }
+            '!' { $c.Unread++; [void]$c.List.Add("No se ha podido leer: $name") }
+            '*' {
+                # OneDrive anuncia la foto con su video, pero solo entrega la foto
+                if ($name -like '*.heic') { $c.Live++; [void]$c.List.Add("Foto de iPhone, no se puede comparar: $name") }
+                else { $c.Different++; [void]$c.List.Add("Distinto: $name") }
+            }
+        }
+    }
+    return $c
+}
+
 # ---------- Programa ----------
 
 try {
@@ -150,6 +193,19 @@ try {
     [void][IO.Directory]::CreateDirectory($dataDir)
     $cfgFile = Join-Path $dataDir 'config.json'
     $logFile = Join-Path $dataDir 'registro.txt'
+
+    # rclone: version fija y su huella oficial (SHA256SUMS de la publicacion)
+    $rcVersion = 'v1.76.1'
+    $rcUrl = "https://github.com/rclone/rclone/releases/download/$rcVersion/rclone-$rcVersion-windows-amd64.zip"
+    $rcSha = 'dd427474e0cdb8bf1461c742340c893f153ec7bede92e5c1c80659248ec1dfa8'
+    $rcSize = 31728496
+    $rcExe = Join-Path $dataDir "rclone-$rcVersion.exe"
+    $rcZip = Join-Path $dataDir 'rclone.zip'
+    $rcConf = Join-Path $dataDir 'rclone.conf'
+    $rcList = Join-Path $dataDir 'comparacion.txt'
+    $rcAuthLog = Join-Path $dataDir 'conexion.txt'
+    $rcScopes = 'Files.Read Files.Read.All offline_access'    # solo lectura
+    $graphUrl = 'https://graph.microsoft.com/v1.0'
 
     $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -171,7 +227,14 @@ try {
     <TextBlock Text="Puedes pausar o cerrar cuando quieras: al continuar, se salta lo ya copiado."
                Foreground="#51606F" Margin="0,2,0,18" TextWrapping="Wrap"/>
 
-    <TextBlock Text="Carpeta que quieres copiar" FontWeight="SemiBold" Margin="0,0,0,5"/>
+    <TextBlock Text="Copiar desde" FontWeight="SemiBold" Margin="0,0,0,5"/>
+    <DockPanel Margin="0,0,0,14" LastChildFill="False" Height="36">
+      <RadioButton x:Name="RadPc" GroupName="Modo" IsChecked="True" Content="Este ordenador" VerticalAlignment="Center"/>
+      <RadioButton x:Name="RadCloud" GroupName="Modo" Content="La nube de OneDrive, sin ocupar su carpeta local" Margin="22,0,0,0" VerticalAlignment="Center"/>
+      <Button x:Name="BtnAcct" Content="Conectar" DockPanel.Dock="Right" Visibility="Hidden"/>
+    </DockPanel>
+
+    <TextBlock x:Name="LblSrc" Text="Carpeta que quieres copiar" FontWeight="SemiBold" Margin="0,0,0,5"/>
     <DockPanel Margin="0,0,0,14">
       <Button x:Name="BtnSrc" Content="Elegir…" DockPanel.Dock="Right" Margin="8,0,0,0"/>
       <TextBox x:Name="TxtSrc"/>
@@ -210,13 +273,14 @@ try {
 '@
     $win = [Windows.Markup.XamlReader]::Parse($xaml)
     $ui = @{}
-    foreach ($n in 'TxtSrc','BtnSrc','TxtDst','BtnDst','ChkSub','LblFinal','LblStatus','LblPct','Bar','LblInfo','LblFile','BtnGo','BtnPause','BtnCheck','BtnOpen','BtnLog') {
+    foreach ($n in 'RadPc','RadCloud','BtnAcct','LblSrc','TxtSrc','BtnSrc','TxtDst','BtnDst','ChkSub','LblFinal','LblStatus','LblPct','Bar','LblInfo','LblFile','BtnGo','BtnPause','BtnCheck','BtnOpen','BtnLog') {
         $ui[$n] = $win.FindName($n)
     }
 
     $app = @{ Phase = 'idle'; Proc = $null; Task = $null; St = $null; Pausing = $false; Asking = $false
               Src = ''; Dst = ''; Total = 0.0; Need = 0.0; Files = 0; NeedFiles = 0
               Cloud = $false; Net = $false; Base = 0.0; BaseFiles = 0; Best = 0.0; Skip = $false; Outage = $false
+              Mode = 'pc'; Texts = @{ pc = ''; cloud = '' }; After = ''; Web = $null; Token = ''; Asked = $false; DeepFor = ''
               Tries = 0; Missing = 0; Until = $null; Queue = (New-Object Collections.ArrayList)
               Log = $null; Samples = (New-Object Collections.ArrayList) }
     $timer = New-Object Windows.Threading.DispatcherTimer
@@ -234,16 +298,51 @@ try {
     }
 
     function Set-Busy([bool]$busy) {
-        foreach ($n in 'TxtSrc','BtnSrc','TxtDst','BtnDst','ChkSub','BtnGo','BtnCheck') { $ui[$n].IsEnabled = -not $busy }
+        foreach ($n in 'RadPc','RadCloud','BtnAcct','TxtSrc','BtnSrc','TxtDst','BtnDst','ChkSub','BtnGo','BtnCheck') { $ui[$n].IsEnabled = -not $busy }
         $ui.BtnPause.IsEnabled = $busy
+        if (-not $busy) { $ui.BtnPause.Content = 'Pausar' }
         Set-Awake $busy
+    }
+
+    function Get-Target {
+        $base = Get-CleanPath $ui.TxtDst.Text
+        if ($app.Mode -eq 'cloud') {
+            $src = Get-CloudPath $ui.TxtSrc.Text
+            if (-not $src) { $src = 'OneDrive' }
+        } else { $src = Get-CleanPath $ui.TxtSrc.Text }
+        return (Get-FinalPath $src $base ([bool]$ui.ChkSub.IsChecked))
     }
 
     function Update-Final {
         try {
-            $f = Get-FinalPath (Get-CleanPath $ui.TxtSrc.Text) (Get-CleanPath $ui.TxtDst.Text) ([bool]$ui.ChkSub.IsChecked)
+            $f = Get-Target
             if ($f) { $ui.LblFinal.Text = "Se guardará en: $f" } else { $ui.LblFinal.Text = '' }
         } catch { $ui.LblFinal.Text = '' }
+    }
+
+    function Update-Mode {
+        $new = 'pc'
+        if ($ui.RadCloud.IsChecked) { $new = 'cloud' }
+        if ($new -ne $app.Mode) {
+            $app.Texts[$app.Mode] = $ui.TxtSrc.Text
+            $app.Mode = $new
+            $ui.TxtSrc.Text = $app.Texts[$new]
+        }
+        $ui.LblSrc.Text = 'Carpeta que quieres copiar'
+        $ui.BtnAcct.Visibility = 'Hidden'
+        if ($new -eq 'cloud') {
+            $ui.LblSrc.Text = 'Carpeta de tu OneDrive (vacío = todo)'
+            $ui.BtnAcct.Visibility = 'Visible'
+            $ui.BtnAcct.Content = 'Conectar'
+            if (Test-Path -LiteralPath $rcConf) { $ui.BtnAcct.Content = 'Desconectar' }
+        }
+        Update-Final
+    }
+
+    function Save-Config {
+        $app.Texts[$app.Mode] = $ui.TxtSrc.Text
+        @{ src = $app.Texts.pc; cloudSrc = $app.Texts.cloud; mode = $app.Mode; dst = $ui.TxtDst.Text; sub = [bool]$ui.ChkSub.IsChecked } |
+            ConvertTo-Json | Set-Content -LiteralPath $cfgFile -Encoding UTF8
     }
 
     function Select-Folder($box, [string]$title) {
@@ -271,7 +370,8 @@ try {
         $app.Skip = $false
         $app.Phase = $phase
         $app.Proc = [Diagnostics.Process]::Start($psi)
-        $app.Task = $app.Proc.StandardOutput.ReadLineAsync()
+        $app.Reader = $app.Proc.StandardOutput
+        $app.Task = $app.Reader.ReadLineAsync()
         $timer.Start()
     }
 
@@ -288,6 +388,7 @@ try {
 
     # $phase: 'scan' (calcular y despues copiar) o 'verify' (solo comparar)
     function Start-Work([string]$phase) {
+        if ($app.Mode -eq 'cloud') { Start-Cloud $phase; return }
         try {
             $src = Get-CleanPath $ui.TxtSrc.Text
             $base = Get-CleanPath $ui.TxtDst.Text
@@ -302,11 +403,11 @@ try {
             $r = Show-Msg "El destino está dentro de OneDrive, así que la copia se volvería a subir a la nube.`n`n¿Quieres continuar?" 'YesNo' 'Warning'
             if ($r -ne 'Yes') { return }
         }
-        $app.Src = $src; $app.Dst = $dst; $app.Pausing = $false
-        $app.Cloud = Test-OneDrive $src; $app.Net = Test-Network $dst
+        $app.Src = $src; $app.Dst = $dst
+        $app.Pausing = $false; $app.Cloud = Test-OneDrive $src; $app.Net = Test-Network $dst
         $app.Base = 0.0; $app.BaseFiles = 0; $app.Best = 0.0; $app.Tries = 0; $app.Outage = $false
         $app.Queue.Clear(); $app.Samples.Clear()
-        @{ src = $src; dst = $base; sub = [bool]$ui.ChkSub.IsChecked } | ConvertTo-Json | Set-Content -LiteralPath $cfgFile -Encoding UTF8
+        Save-Config
         $app.Log = New-Object IO.StreamWriter($logFile, $false, (New-Object Text.UTF8Encoding($true)))
         $app.Log.WriteLine("Inicio: $(Get-Date)`r`nOrigen: $src`r`nDestino: $dst`r`n")
         if ($phase -eq 'verify') { $app.Log.WriteLine("Verificación. Archivos que faltan en el destino o son distintos:") }
@@ -391,6 +492,355 @@ try {
         Start-Next
     }
 
+    # ---------- Copia directa desde la nube con rclone ----------
+
+    function Start-Rclone([string]$phase, [string]$arguments, [bool]$readOut) {
+        $psi = New-Object Diagnostics.ProcessStartInfo
+        $psi.FileName = $rcExe
+        $psi.Arguments = $arguments
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.EnvironmentVariables['RCLONE_CONFIG'] = $rcConf
+        $psi.EnvironmentVariables['RCLONE_ONEDRIVE_ACCESS_SCOPES'] = $rcScopes
+        if ($readOut) { $psi.RedirectStandardOutput = $true; $psi.StandardOutputEncoding = [Text.Encoding]::UTF8 }
+        else { $psi.RedirectStandardError = $true; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8 }
+        $proc = [Diagnostics.Process]::Start($psi)
+        if ($phase -eq 'list') { return $proc }
+        $app.St = @{ Stats = $null; Checked = $false; LastError = ''; Full = $false; Auth = $false; Net = $false; NoHash = 0 }
+        $app.Phase = $phase
+        $app.Proc = $proc
+        if ($readOut) { $app.Reader = $proc.StandardOutput } else { $app.Reader = $proc.StandardError }
+        $app.Task = $app.Reader.ReadLineAsync()
+        $timer.Start()
+    }
+
+    function Show-Busy([string]$status, [string]$detail, [string]$cancel = 'Cancelar') {
+        $ui.LblStatus.Text = $status; $ui.LblFile.Text = $detail
+        $ui.LblPct.Text = ''; $ui.LblInfo.Text = ''
+        $ui.Bar.Value = 0; $ui.Bar.IsIndeterminate = $true
+        $ui.BtnPause.Content = $cancel
+        Set-Busy $true
+    }
+
+    function New-Web {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072    # TLS 1.2
+        return (New-Object Net.WebClient)
+    }
+
+    # Prepara lo necesario (rclone y la conexion) y despues hace $phase: 'scan', 'verify', 'browse' o nada
+    function Start-Cloud([string]$phase) {
+        $app.After = $phase; $app.Pausing = $false
+        if ($phase -eq 'scan' -or $phase -eq 'verify') {
+            $app.Src = Get-CloudPath $ui.TxtSrc.Text
+            try { $app.Dst = Get-Target } catch { [void](Show-Msg 'La ruta de destino no es válida.' 'OK' 'Warning'); return }
+            if (-not $app.Dst) { [void](Show-Msg 'Elige dónde guardar la copia.'); return }
+        }
+        if (-not (Test-Path -LiteralPath $rcExe)) {
+            $r = Show-Msg "Para copiar directamente de la nube hace falta rclone, un programa gratuito y de código abierto (30 MB).`n`nSe descargará de su página oficial en GitHub y se guardará en:`n$dataDir`n`n¿Quieres descargarlo?" 'YesNo' 'Question'
+            if ($r -ne 'Yes') { return }
+            Show-Busy 'Descargando rclone…' ''
+            $app.Web = New-Web
+            $app.Task = $app.Web.DownloadFileTaskAsync($rcUrl, $rcZip)
+            $app.Phase = 'download'
+            $timer.Start()
+            return
+        }
+        if (-not (Test-Path -LiteralPath $rcConf)) {
+            Show-Busy 'Inicia sesión en la ventana del navegador…' 'Solo pide permiso de lectura: no puede cambiar ni borrar nada en tu OneDrive.'
+            $app.Token = ''
+            Remove-Item -LiteralPath $rcAuthLog -ErrorAction SilentlyContinue
+            Start-Rclone 'connect' ('authorize onedrive --log-file ' + (ConvertTo-Arg $rcAuthLog)) $true
+            return
+        }
+        $app.After = ''
+        if ($phase -eq 'browse') { Select-CloudFolder; return }
+        if ($phase -ne 'scan' -and $phase -ne 'verify') { return }
+
+        if ($phase -eq 'scan' -and (Test-OneDrive $app.Dst)) {
+            $r = Show-Msg "El destino está dentro de OneDrive, así que la copia se volvería a subir a la nube.`n`n¿Quieres continuar?" 'YesNo' 'Warning'
+            if ($r -ne 'Yes') { return }
+        }
+        Save-Config
+        $app.Log = New-Object IO.StreamWriter($logFile, $false, (New-Object Text.UTF8Encoding($true)))
+        $app.Log.WriteLine("Inicio: $(Get-Date)`r`nOrigen: OneDrive (nube): /$($app.Src)`r`nDestino: $($app.Dst)`r`n")
+        $app.Tries = 0; $app.Asked = $false; $app.Cloud = $false
+        if ($phase -eq 'verify') {
+            Show-Busy 'Comparando el contenido con la nube…' ''
+            Remove-Item -LiteralPath $rcList -ErrorAction SilentlyContinue
+            Start-Rclone 'cloudcheck' ('check ' + (Get-CloudArgs) + ' --one-way --combined ' + (ConvertTo-Arg $rcList) + ' --log-level NOTICE --stats-log-level NOTICE') $false
+        } else { Start-CloudCopy }
+    }
+
+    function Get-CloudArgs {
+        $a = (ConvertTo-Arg ('onedrive:' + $app.Src)) + ' ' + (ConvertTo-Arg $app.Dst) + ' --use-json-log --stats 1s --modify-window 2s --retries 1 --low-level-retries 5 --timeout 60s --checkers 16'
+        # El almacen personal no se puede leer desde fuera y haria fallar la copia de todo OneDrive
+        if (-not $app.Src) { $a += ' --exclude "/Personal Vault/**" --exclude "/Almacén personal/**"' }
+        return $a
+    }
+
+    function Start-CloudCopy {
+        Show-Busy 'Comparando la nube con el destino…' 'Con muchos archivos puede tardar unos minutos.' 'Pausar'
+        $app.Samples.Clear()
+        # Primero compara todo (para saber el total) y mezcla grandes y pequenos para aprovechar la conexion
+        # Tras una verificacion con contenido distinto, compara el contenido y no solo tamano y fecha
+        $deep = ''
+        if ($app.DeepFor -eq "$($app.Src)|$($app.Dst)") { $deep = ' --checksum' }
+        Start-Rclone 'cloud' ('copy ' + (Get-CloudArgs) + $deep + ' --log-level INFO --check-first --order-by size,mixed,25 --transfers 8 --inplace --create-empty-src-dirs') $false
+    }
+
+    function Update-Cloud {
+        $s = $app.St.Stats
+        if (-not $s) { return }
+        if ($app.Phase -eq 'cloudcheck') { $ui.LblInfo.Text = '{0:N0} archivos comparados' -f $s.checks; return }
+        if (-not $app.St.Checked) { $ui.LblInfo.Text = '{0:N0} elementos encontrados en la nube' -f $s.listed; return }
+        $cur = [double]$s.bytes; $total = [double]$s.totalBytes
+        $pct = 0.0
+        if ($total -gt 0) { $pct = [math]::Min(99.9, 100 * $cur / $total) }
+        $ui.Bar.IsIndeterminate = $false
+        $ui.Bar.Value = $pct
+        $ui.LblPct.Text = '{0:N1} %' -f ([math]::Floor($pct * 10) / 10)
+        $ui.LblStatus.Text = 'Copiando directamente de la nube…'
+        $now = Get-Date
+        [void]$app.Samples.Add(@($now, $cur))
+        while ($app.Samples.Count -gt 2 -and ($now - $app.Samples[0][0]).TotalSeconds -gt 60) { $app.Samples.RemoveAt(0) }
+        $info = '{0} de {1}  ·  {2:N0} de {3:N0} archivos' -f (Format-Size $cur), (Format-Size $total), [double]$s.transfers, [double]$s.totalTransfers
+        $secs = ($now - $app.Samples[0][0]).TotalSeconds
+        if ($secs -ge 5 -and $cur -gt $app.Samples[0][1]) {
+            $rate = ($cur - $app.Samples[0][1]) / $secs
+            $info += '  ·  {0}/s  ·  quedan {1}' -f (Format-Size $rate), (Format-Time (($total - $cur) / $rate))
+        }
+        $ui.LblInfo.Text = $info
+        $ui.LblFile.Text = (@($s.transferring | Where-Object { $_ } | Select-Object -First 3 | ForEach-Object { [IO.Path]::GetFileName($_.name) }) -join '  ·  ')
+        if ($app.St.Full -and -not $app.Skip) { $app.Skip = $true; try { $app.Proc.Kill() } catch { } }
+        if (-not $app.Asked) {
+            $app.Asked = $true
+            $app.Need = $total
+            $timer.Stop()
+            $go = Test-Space
+            $timer.Start()
+            if (-not $go) { Suspend-Copy }
+        }
+    }
+
+    function Complete-Cloud([int]$code) {
+        $st = $app.St
+        $ui.Bar.IsIndeterminate = $false
+        if ($app.Phase -eq 'connect') {
+            $err = ''
+            if (Test-Path -LiteralPath $rcAuthLog) {
+                $err = [string](Get-Content -LiteralPath $rcAuthLog -Encoding UTF8 | Where-Object { $_ -match 'ERROR|CRITICAL|Failed' } | Select-Object -Last 1)
+                Remove-Item -LiteralPath $rcAuthLog -ErrorAction SilentlyContinue
+            }
+            if ($code -ne 0 -or -not $app.Token) {
+                Stop-All 'No se ha podido conectar con OneDrive.' 'Copiar'
+                [void](Show-Msg "No se ha completado el inicio de sesión.`n`nSi es una cuenta de trabajo o de estudios, puede que el administrador tenga que autorizar rclone.`n`n$err" 'OK' 'Warning')
+                return
+            }
+            # Pregunta a OneDrive cual es la unidad principal de la cuenta
+            $app.Web = New-Web
+            $app.Web.Encoding = [Text.Encoding]::UTF8
+            $app.Web.Headers.Add('Authorization', 'Bearer ' + (ConvertFrom-Json $app.Token).access_token)
+            $app.Task = $app.Web.DownloadStringTaskAsync("$graphUrl/me/drive")
+            $app.Phase = 'drive'
+            $ui.LblStatus.Text = 'Terminando la conexión…'
+            $timer.Start()
+            return
+        }
+        if ($st.Auth) {
+            Remove-Item -LiteralPath $rcConf -ErrorAction SilentlyContinue
+            Stop-All 'La conexión con OneDrive ha caducado.' 'Continuar'
+            Update-Mode
+            [void](Show-Msg 'La conexión con OneDrive ha caducado. Pulsa Continuar para volver a iniciar sesión: seguirá con lo que falta.' 'OK' 'Warning')
+            return
+        }
+        if ($code -eq 3) {
+            Stop-All 'No encuentro esa carpeta en OneDrive.' 'Copiar'
+            $ui.LblFile.Text = 'Pulsa «Elegir…» para buscarla.'
+            if ($app.After -eq '' -and $st.LastError -match 'Local file system') { $ui.LblStatus.Text = 'La carpeta de destino todavía no existe.'; $ui.LblFile.Text = '' }
+            return
+        }
+        if ($app.Phase -eq 'cloudcheck') {
+            $c = Read-Combined $rcList
+            Remove-Item -LiteralPath $rcList -ErrorAction SilentlyContinue
+            foreach ($l in $c.List) { $app.Log.WriteLine($l) }
+            $left = $c.Missing + $c.Different
+            $app.DeepFor = ''
+            if ($c.Different -gt 0) { $app.DeepFor = "$($app.Src)|$($app.Dst)" }
+            $all = $c.Same + $c.Live + $left + $c.Unread
+            $ui.Bar.Value = 0; $ui.LblPct.Text = ''
+            if ($all -gt 0) { $ui.Bar.Value = 100 * ($c.Same + $c.Live) / $all; $ui.LblPct.Text = '{0:N1} %' -f ([math]::Floor($ui.Bar.Value * 10) / 10) }
+            $ui.LblInfo.Text = '{0:N0} de {1:N0} archivos están en el destino' -f ($c.Same + $c.Live), $all
+            if ($c.Unread -gt 0 -or $st.Net -or ($code -ne 0 -and $left -eq 0 -and $c.Live -eq 0)) {
+                Stop-All 'La verificación no se ha podido completar.' 'Continuar'
+                $ui.LblFile.Text = 'Comprueba la conexión y vuelve a pulsar Verificar. El detalle está en «Ver registro».'
+            } elseif ($left -gt 0) {
+                Stop-All ('Archivos que faltan o son distintos: {0:N0}' -f $left) 'Copiar faltantes'
+                $ui.LblFile.Text = 'Pulsa «Copiar faltantes» para copiar solo esos. La lista está en «Ver registro».'
+            } elseif ($all -eq 0) {
+                Stop-All 'La carpeta de OneDrive no tiene archivos.' 'Copiar'
+            } else {
+                Stop-All 'Verificado: están todos los archivos.' 'Copiar'
+                $ui.LblFile.Text = 'El contenido es idéntico al de la nube.'
+                if ($st.NoHash -gt 0) { $ui.LblFile.Text = 'Coinciden nombre y tamaño. De {0:N0} archivos no se ha podido comparar el contenido.' -f $st.NoHash }
+                elseif ($c.Live -gt 0) { $ui.LblFile.Text = 'Contenido idéntico, salvo {0:N0} fotos de iPhone que no se pueden comparar (ver registro).' -f $c.Live }
+            }
+            return
+        }
+        # Fase 'cloud'
+        if ($st.Full) {
+            Stop-All 'No queda espacio en el disco.' 'Continuar'
+            [void](Show-Msg "Se ha llenado el disco de destino.`n`nLibera espacio y pulsa Continuar: seguirá con lo que falta." 'OK' 'Warning')
+            return
+        }
+        $n = 0; $b = 0.0; $bad = 0
+        if ($st.Stats) { $n = [double]$st.Stats.transfers; $b = [double]$st.Stats.bytes; $bad = [double]$st.Stats.errors }
+        if ($code -eq 0) {
+            $app.DeepFor = ''
+            Stop-All 'Copia completa y verificada.' 'Copiar'
+            $ui.Bar.Value = 100; $ui.LblPct.Text = '100 %'
+            $ui.LblInfo.Text = '{0:N0} archivos copiados ahora ({1})' -f $n, (Format-Size $b)
+            $ui.LblFile.Text = 'Se ha comprobado cada archivo al copiarlo. Los que ya estaban no se han tocado.'
+            return
+        }
+        if ($st.Net -and $n -gt 0) { $app.Tries = 0 }
+        $app.Tries++
+        $max = 3; $wait = 10
+        if ($st.Net) { $max = 20; $wait = [math]::Min(300, 30 * $app.Tries) }
+        if ($app.Tries -gt $max) {
+            Stop-All 'Ha terminado, pero algunos archivos no se han copiado.' 'Copiar faltantes'
+            $ui.LblInfo.Text = $st.LastError
+            $ui.LblFile.Text = 'Pulsa «Copiar faltantes» para reintentarlo. La lista está en «Ver registro».'
+            return
+        }
+        $app.Missing = [math]::Max($bad, 1); $app.Outage = $st.Net
+        $app.Until = (Get-Date).AddSeconds($wait); $app.Phase = 'wait'
+        $timer.Start()
+    }
+
+    # Descarga de rclone y consulta de la unidad: tareas de red sin proceso
+    function Complete-Web {
+        $timer.Stop()
+        $phase = $app.Phase; $task = $app.Task
+        $app.Web.Dispose(); $app.Web = $null
+        if ($task.IsFaulted -or $task.IsCanceled) {
+            Remove-Item -LiteralPath $rcZip -ErrorAction SilentlyContinue
+            $why = 'cancelado'
+            if ($task.Exception) { $why = $task.Exception.GetBaseException().Message }
+            Stop-All 'No se ha podido completar la conexión con Internet.' 'Copiar'
+            [void](Show-Msg "No se ha podido completar.`n`n$why" 'OK' 'Warning')
+            return
+        }
+        if ($phase -eq 'download') {
+            $sha = [Security.Cryptography.SHA256]::Create()
+            $f = [IO.File]::OpenRead($rcZip)
+            try { $hash = [BitConverter]::ToString($sha.ComputeHash($f)).Replace('-', '').ToLowerInvariant() } finally { $f.Dispose(); $sha.Dispose() }
+            if ($hash -ne $rcSha) {
+                Remove-Item -LiteralPath $rcZip
+                Stop-All 'La descarga de rclone no es válida.' 'Copiar'
+                [void](Show-Msg 'El archivo descargado no coincide con el original de rclone, así que se ha borrado sin usarlo. Vuelve a intentarlo.' 'OK' 'Error')
+                return
+            }
+            Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+            $zip = [IO.Compression.ZipFile]::OpenRead($rcZip)
+            try {
+                $e = $zip.Entries | Where-Object { $_.Name -eq 'rclone.exe' } | Select-Object -First 1
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($e, "$rcExe.tmp", $true)
+            } finally { $zip.Dispose() }
+            Move-Item -LiteralPath "$rcExe.tmp" -Destination $rcExe -Force
+            Remove-Item -LiteralPath $rcZip
+        } else {
+            $d = ConvertFrom-Json $task.Result
+            $conf = "[onedrive]`ntype = onedrive`naccess_scopes = $rcScopes`ntoken = $($app.Token)`ndrive_id = $($d.id)`ndrive_type = $($d.driveType)`n"
+            $app.Token = ''
+            [IO.File]::WriteAllText($rcConf, $conf, (New-Object Text.UTF8Encoding($false)))
+        }
+        $after = $app.After
+        Stop-All 'Conectado con OneDrive.' 'Copiar'
+        Update-Mode
+        Start-Cloud $after
+    }
+
+    function Select-CloudFolder {
+        $x = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Elegir carpeta de OneDrive" Width="520" Height="480" WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        Background="#F5F7FA" FontFamily="Segoe UI" FontSize="14">
+  <DockPanel Margin="18">
+    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+      <Button x:Name="Up" Content="Subir" Padding="14,6" Background="White" BorderBrush="#B8C2CE"/>
+      <TextBlock x:Name="Path" VerticalAlignment="Center" Margin="12,0,0,0" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+    </DockPanel>
+    <DockPanel DockPanel.Dock="Bottom" Margin="0,12,0,0" LastChildFill="False">
+      <Button x:Name="Ok" Content="Elegir esta carpeta" Padding="16,7" Background="#0F6CBD" BorderBrush="#0F6CBD" Foreground="White" FontWeight="SemiBold"/>
+      <Button x:Name="No" Content="Cancelar" IsCancel="True" Padding="16,7" Margin="8,0,0,0" Background="White" BorderBrush="#B8C2CE"/>
+    </DockPanel>
+    <TextBlock x:Name="Note" DockPanel.Dock="Bottom" Foreground="#51606F" Margin="0,8,0,0" TextWrapping="Wrap" Text="Doble clic para entrar en una carpeta."/>
+    <ListBox x:Name="List" BorderBrush="#B8C2CE" Padding="4"/>
+  </DockPanel>
+</Window>
+"@
+        $dlg = [Windows.Markup.XamlReader]::Parse($x)
+        $dlg.Owner = $win
+        $nav = @{ Path = (Get-CloudPath $ui.TxtSrc.Text); Proc = $null; Out = $null; Err = $null; Ok = $false }
+        $c = @{}
+        foreach ($n in 'Up','Path','Ok','No','Note','List') { $c[$n] = $dlg.FindName($n) }
+        $tick = New-Object Windows.Threading.DispatcherTimer
+        $tick.Interval = [TimeSpan]::FromMilliseconds(150)
+        $stop = {
+            $tick.Stop()
+            if ($nav.Proc) { try { if (-not $nav.Proc.HasExited) { $nav.Proc.Kill() } } catch { }; $nav.Proc = $null }
+        }
+        $load = {
+            & $stop
+            $c.Path.Text = 'OneDrive'
+            if ($nav.Path) { $c.Path.Text = 'OneDrive / ' + $nav.Path.Replace('/', ' / ') }
+            $c.Up.IsEnabled = [bool]$nav.Path
+            $c.List.Items.Clear()
+            $c.Note.Text = 'Cargando…'
+            Remove-Item -LiteralPath $rcAuthLog -ErrorAction SilentlyContinue
+            $nav.Proc = Start-Rclone 'list' ('lsf --dirs-only --retries 1 --low-level-retries 3 --contimeout 15s --log-file ' + (ConvertTo-Arg $rcAuthLog) + ' ' + (ConvertTo-Arg ('onedrive:' + $nav.Path))) $true
+            $nav.Out = $nav.Proc.StandardOutput.ReadToEndAsync()
+            $tick.Start()
+        }
+        $enter = {
+            if ($c.List.SelectedItem) {
+                $nav.Path = ($nav.Path + '/' + $c.List.SelectedItem).Trim('/')
+                & $load
+            }
+        }
+        $tick.Add_Tick({
+            if (-not $nav.Proc -or -not $nav.Out.IsCompleted -or -not $nav.Proc.HasExited) { return }
+            $tick.Stop()
+            $code = $nav.Proc.ExitCode; $nav.Proc = $null
+            foreach ($d in ($nav.Out.Result -split "`r?`n" | Where-Object { $_ } | Sort-Object)) { [void]$c.List.Items.Add($d.TrimEnd('/')) }
+            $err = ''
+            if (Test-Path -LiteralPath $rcAuthLog) { $err = [IO.File]::ReadAllText($rcAuthLog); Remove-Item -LiteralPath $rcAuthLog -ErrorAction SilentlyContinue }
+            if ($code -eq 0) {
+                $c.Note.Text = 'Doble clic para entrar en una carpeta.'
+                if ($c.List.Items.Count -eq 0) { $c.Note.Text = 'No hay más carpetas dentro.' }
+            } elseif ($err -match "invalid_grant|couldn't fetch token|empty token") {
+                $c.Note.Text = 'La conexión ha caducado. Cierra esta ventana, pulsa Desconectar y vuelve a conectar.'
+            } elseif ($code -eq 3 -and $nav.Path) { $nav.Path = ''; & $load }
+            else { $c.Note.Text = 'No se ha podido leer esta carpeta. Comprueba la conexión a Internet.' }
+        })
+        $c.List.Add_MouseDoubleClick($enter)
+        $c.Up.Add_Click({
+            $i = $nav.Path.LastIndexOf('/')
+            if ($i -lt 0) { $nav.Path = '' } else { $nav.Path = $nav.Path.Substring(0, $i) }
+            & $load
+        })
+        $c.Ok.Add_Click({
+            # Si hay una carpeta marcada, es la elegida
+            if ($c.List.SelectedItem) { $nav.Path = ($nav.Path + '/' + $c.List.SelectedItem).Trim('/') }
+            $nav.Ok = $true
+            $dlg.Close()
+        })
+        & $load
+        [void]$dlg.ShowDialog()
+        & $stop
+        if ($nav.Ok) { $ui.TxtSrc.Text = $nav.Path; Update-Final }
+    }
+
     function Complete-Phase {
         $timer.Stop()
         $app.Proc.WaitForExit()
@@ -398,10 +848,12 @@ try {
         $app.Proc.Dispose(); $app.Proc = $null
         $st = $app.St
         if ($app.Pausing) {
-            if ($app.Phase -eq 'verify') { Stop-All 'Verificación cancelada.' 'Copiar' }
+            if ($app.Phase -eq 'connect') { $app.Token = ''; Remove-Item -LiteralPath $rcAuthLog -ErrorAction SilentlyContinue; Stop-All 'Conexión cancelada.' 'Copiar' }
+            elseif ($app.Phase -eq 'verify' -or $app.Phase -eq 'cloudcheck') { Stop-All 'Verificación cancelada.' 'Copiar' }
             else { Stop-All 'En pausa. Pulsa Continuar cuando quieras.' 'Continuar' }
             return
         }
+        if ($app.Phase -eq 'connect' -or $app.Phase -like 'cloud*') { Complete-Cloud $code; return }
         if (-not $app.Skip -and ($code -ge 16 -or $code -lt 0 -or $st.Rows.Count -lt 3)) {
             if ($app.Phase -eq 'verify') { Stop-All 'No se ha podido verificar la copia.' 'Copiar' }
             else { Stop-All 'No se ha podido hacer la copia.' 'Continuar' }
@@ -488,22 +940,42 @@ try {
         try {
             if ($app.Phase -eq 'wait') {
                 $s = [math]::Ceiling(($app.Until - (Get-Date)).TotalSeconds)
-                if ($s -le 0) { $app.Samples.Clear(); Start-Round; return }
+                if ($s -le 0) {
+                    $app.Samples.Clear()
+                    if ($app.Mode -eq 'cloud') { Start-CloudCopy } else { Start-Round }
+                    return
+                }
                 $ui.LblStatus.Text = 'Archivos que faltan: {0:N0}. Reintento en {1:N0} s…' -f $app.Missing, $s
-                if ($app.Outage) { $ui.LblFile.Text = 'OneDrive no responde: comprueba que está abierto y con conexión.' }
+                $ui.Bar.IsIndeterminate = $false
+                if ($app.Outage) { $ui.LblFile.Text = 'OneDrive no responde: comprueba la conexión a Internet y que esté abierto.' }
+                elseif ($app.Mode -eq 'cloud') { $ui.LblFile.Text = 'El detalle está en «Ver registro».' }
                 else { $ui.LblFile.Text = 'Puede que estén abiertos en otro programa.' }
+                return
+            }
+            if ($app.Phase -eq 'download' -or $app.Phase -eq 'drive') {
+                if ($app.Task.IsCompleted) { Complete-Web; return }
+                if ($app.Phase -eq 'download' -and (Test-Path -LiteralPath $rcZip)) {
+                    $ui.Bar.IsIndeterminate = $false
+                    $ui.Bar.Value = [math]::Min(100, 100 * (New-Object IO.FileInfo($rcZip)).Length / $rcSize)
+                }
                 return
             }
             $until = (Get-Date).AddMilliseconds(120)
             while ($app.Task.IsCompleted) {
                 $line = $app.Task.Result
                 if ($null -eq $line) { Complete-Phase; return }
-                if ((Read-Line $app.St $line) -and $app.Log) { $app.Log.WriteLine($line.Trim()) }
-                $app.Task = $app.Proc.StandardOutput.ReadLineAsync()
+                if ($app.Phase -eq 'connect') { if ($line.StartsWith('{')) { $app.Token = $line.Trim() } }
+                elseif ($app.Phase -like 'cloud*') {
+                    $text = Read-CloudLine $app.St $line
+                    if ($text) { $app.Log.WriteLine($text) }
+                }
+                elseif ((Read-Line $app.St $line) -and $app.Log) { $app.Log.WriteLine($line.Trim()) }
+                $app.Task = $app.Reader.ReadLineAsync()
                 if ((Get-Date) -gt $until) { break }
             }
             if ($app.Log) { $app.Log.Flush() }
             if (($app.Phase -eq 'small' -or $app.Phase -eq 'large') -and -not $app.Pausing) { Update-Progress }
+            if ($app.Phase -like 'cloud*' -and -not $app.Pausing) { Update-Cloud }
         } catch {
             $err = $_
             if ($app.Proc) { try { $app.Proc.Kill() } catch { } }
@@ -515,12 +987,28 @@ try {
     function Suspend-Copy {
         $app.Pausing = $true
         $ui.BtnPause.IsEnabled = $false
+        if ($app.Phase -eq 'download' -or $app.Phase -eq 'drive') { try { $app.Web.CancelAsync() } catch { }; return }
         if ($app.Phase -eq 'wait') { Stop-All 'En pausa. Pulsa Continuar cuando quieras.' 'Continuar'; return }
         $ui.LblStatus.Text = 'Pausando…'
         try { $app.Proc.Kill() } catch { }
     }
 
-    $ui.BtnSrc.Add_Click({ Select-Folder $ui.TxtSrc 'Carpeta que quieres copiar' })
+    $ui.BtnSrc.Add_Click({
+        try {
+            if ($app.Mode -eq 'cloud') { Start-Cloud 'browse' } else { Select-Folder $ui.TxtSrc 'Carpeta que quieres copiar' }
+        } catch { $err = $_; Stop-All 'No se ha podido abrir la lista de carpetas.' 'Copiar'; [void](Show-Msg "$err" 'OK' 'Error') }
+    })
+    $ui.RadPc.Add_Checked({ Update-Mode; $ui.BtnGo.Content = 'Copiar' })
+    $ui.RadCloud.Add_Checked({ Update-Mode; $ui.BtnGo.Content = 'Copiar' })
+    $ui.BtnAcct.Add_Click({
+        try {
+            if (Test-Path -LiteralPath $rcConf) {
+                Remove-Item -LiteralPath $rcConf
+                $ui.LblStatus.Text = 'Desconectado. La sesión guardada en este ordenador se ha borrado.'
+                Update-Mode
+            } else { Start-Cloud '' }
+        } catch { $err = $_; Stop-All 'No se ha podido conectar.' 'Copiar'; [void](Show-Msg "$err" 'OK' 'Error') }
+    })
     $ui.BtnDst.Add_Click({ Select-Folder $ui.TxtDst 'Dónde quieres guardar la copia' })
     $reset = { Update-Final; if ($app.Phase -eq 'idle') { $ui.BtnGo.Content = 'Copiar' } }
     $ui.TxtSrc.Add_TextChanged($reset)
@@ -539,7 +1027,7 @@ try {
     })
     $ui.BtnOpen.Add_Click({
         $f = ''
-        try { $f = Get-FinalPath (Get-CleanPath $ui.TxtSrc.Text) (Get-CleanPath $ui.TxtDst.Text) ([bool]$ui.ChkSub.IsChecked) } catch { }
+        try { $f = Get-Target } catch { }
         if ($f -and (Test-Path -LiteralPath $f)) { Start-Process explorer.exe -ArgumentList (ConvertTo-Arg $f) }
         else { [void](Show-Msg 'La carpeta de destino todavía no existe.') }
     })
@@ -551,11 +1039,12 @@ try {
         $app.Asking = $true
         $timer.Stop()
         $r = 'Yes'   # una verificacion se puede cortar sin preguntar
-        try { if ($app.Phase -ne 'verify') { $r = Show-Msg "La copia está en marcha. Si cierras, podrás continuar otro día donde la dejaste.`n`n¿Quieres pausarla y cerrar?" 'YesNo' 'Question' } }
+        try { if ($app.Phase -notin 'verify', 'cloudcheck', 'connect', 'download', 'drive') { $r = Show-Msg "La copia está en marcha. Si cierras, podrás continuar otro día donde la dejaste.`n`n¿Quieres pausarla y cerrar?" 'YesNo' 'Question' } }
         finally { $app.Asking = $false }
         if ($r -ne 'Yes') { $timer.Start(); return }
         if ($app.Phase -ne 'idle') {
             $app.Pausing = $true
+            if ($app.Web) { try { $app.Web.CancelAsync() } catch { } }
             if ($app.Proc) { try { $app.Proc.Kill(); [void]$app.Proc.WaitForExit(5000) } catch { } }
             Stop-All 'En pausa.' 'Continuar'
         }
@@ -566,6 +1055,8 @@ try {
         try {
             $c = Get-Content -LiteralPath $cfgFile -Raw -Encoding UTF8 | ConvertFrom-Json
             $ui.ChkSub.IsChecked = [bool]$c.sub; $ui.TxtSrc.Text = $c.src; $ui.TxtDst.Text = $c.dst
+            $app.Texts.pc = [string]$c.src; $app.Texts.cloud = [string]$c.cloudSrc
+            if ($c.mode -eq 'cloud') { $ui.RadCloud.IsChecked = $true }
         } catch { }
     } elseif ($env:OneDrive) { $ui.TxtSrc.Text = $env:OneDrive }
 
