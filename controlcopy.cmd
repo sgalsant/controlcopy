@@ -141,7 +141,17 @@ function Get-CloudPath([string]$p) { return $p.Trim().Trim('"').Replace('\', '/'
 
 # Interpreta una linea del registro JSON de rclone. Devuelve el texto para el registro, o $null.
 function Read-CloudLine($st, [string]$line) {
-    if (-not $line.Trim()) { return $null }
+    if (-not $line.Trim() -or $line -match '^\S+ \S+ DEBUG ') { return $null }
+    # Del nivel debug solo interesa saber si OneDrive esta limitando las peticiones
+    if ($line.Contains('"level":"debug"')) {
+        if (-not ($line -match 'Too many requests\. Trying again in (\d+) seconds')) { return $null }
+        $now = Get-Date
+        $wait = [int]$Matches[1]
+        $new = $now -gt $st.Slow
+        if ($now.AddSeconds($wait) -gt $st.Slow) { $st.Slow = $now.AddSeconds($wait + 15) }
+        if ($new) { return "aviso: OneDrive limita las peticiones; espera $wait s" }
+        return $null
+    }
     try { $j = ConvertFrom-Json $line } catch { return $line.Trim() }
     if ($j.stats) { $st.Stats = $j.stats; return $null }
     $text = [string]$j.msg
@@ -547,7 +557,7 @@ try {
         else { $psi.RedirectStandardError = $true; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8 }
         $proc = [Diagnostics.Process]::Start($psi)
         if ($phase -eq 'list') { return $proc }
-        $app.St = @{ Stats = $null; Checked = $false; LastError = ''; Full = $false; Auth = $false; Net = $false; NoHash = 0 }
+        $app.St = @{ Stats = $null; Checked = $false; LastError = ''; Full = $false; Auth = $false; Net = $false; NoHash = 0; Slow = [datetime]::MinValue }
         $app.Phase = $phase
         $app.Proc = $proc
         if ($readOut) { $app.Reader = $proc.StandardOutput } else { $app.Reader = $proc.StandardError }
@@ -613,7 +623,7 @@ try {
     }
 
     function Get-CloudArgs {
-        $a = (ConvertTo-Arg ('onedrive:' + $app.Src)) + ' ' + (ConvertTo-Arg $app.Dst) + ' --use-json-log --stats 1s --modify-window 2s --retries 1 --low-level-retries 5 --timeout 60s --checkers 16'
+        $a = (ConvertTo-Arg ('onedrive:' + $app.Src)) + ' ' + (ConvertTo-Arg $app.Dst) + ' --use-json-log --stats 1s --modify-window 2s --retries 1 --low-level-retries 10 --timeout 60s --checkers 16'
         # El almacen personal no se puede leer desde fuera y haria fallar la copia de todo OneDrive
         if (-not $app.Src) { $a += ' --exclude "/Personal Vault/**" --exclude "/Almacén personal/**"' }
         return $a
@@ -626,7 +636,7 @@ try {
         # Tras una verificacion con contenido distinto, compara el contenido y no solo tamano y fecha
         $deep = ''
         if ($app.DeepFor -eq "$($app.Src)|$($app.Dst)") { $deep = ' --checksum' }
-        Start-Rclone 'cloud' ('copy ' + (Get-CloudArgs) + $deep + ' --log-level INFO --check-first --order-by size,mixed,25 --transfers 8 --inplace --create-empty-src-dirs') $false
+        Start-Rclone 'cloud' ('copy ' + (Get-CloudArgs) + $deep + ' --log-level DEBUG --check-first --order-by size,mixed,25 --transfers 16 --inplace --create-empty-src-dirs') $false
     }
 
     function Update-Cloud {
@@ -641,6 +651,7 @@ try {
         $ui.Bar.Value = $pct
         $ui.LblPct.Text = '{0:N1} %' -f ([math]::Floor($pct * 10) / 10)
         $ui.LblStatus.Text = 'Copiando directamente de la nube…'
+        if ((Get-Date) -lt $app.St.Slow) { $ui.LblStatus.Text = 'OneDrive está limitando la velocidad. Sigue solo…' }
         $now = Get-Date
         [void]$app.Samples.Add(@($now, $cur))
         while ($app.Samples.Count -gt 2 -and ($now - $app.Samples[0][0]).TotalSeconds -gt 60) { $app.Samples.RemoveAt(0) }

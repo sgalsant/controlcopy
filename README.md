@@ -54,7 +54,8 @@ El programa descarga rclone de su [página oficial en GitHub](https://github.com
 
 ## Qué hace por ti
 
-- **Copia varios archivos a la vez:** con robocopy, desde la carpeta de OneDrive, hasta 16, o 4 si pasan de 64 MB; en otras copias, 8 pequeños a la vez y los grandes de uno en uno. Desde la nube, 8.
+- **Copia varios archivos a la vez:** con robocopy, desde la carpeta de OneDrive, hasta 16, o 4 si pasan de 64 MB; en otras copias, 8 pequeños a la vez y los grandes de uno en uno. Desde la nube, 16.
+- **Avisa si OneDrive limita la velocidad:** ocurre cuando recibe muchas peticiones seguidas. La copia espera lo que pide OneDrive y sigue sola.
 - **No se atasca:** si un archivo falla, sigue con los demás y lo reintenta al final.
 - **Aguanta cortes:** si OneDrive deja de responder, espera y continúa solo.
 - **Avisa del espacio:** lo comprueba antes de empezar y se detiene si se llena el disco.
