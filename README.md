@@ -72,7 +72,9 @@ El programa descarga rclone de su [página oficial en GitHub](https://github.com
 
 ## Si no puedes iniciar sesión
 
-Si aparece un error con el **puerto 53682**, Windows lo tiene reservado; suele pasar con Hyper-V, WSL o Docker. Cierra las máquinas virtuales, abre **Símbolo del sistema** como administrador y ejecuta:
+rclone necesita el **puerto 53682** para iniciar sesión, y a veces Windows lo tiene reservado; suele pasar con Hyper-V, WSL o Docker. Si ocurre, ControlCopy se ofrece a arreglarlo: Windows te pedirá permiso de administrador y el inicio de sesión continuará solo. Las máquinas virtuales pueden quedarse un momento sin red.
+
+Para hacerlo a mano, cierra las máquinas virtuales, abre **Símbolo del sistema** como administrador y ejecuta:
 
 ```bat
 net stop winnat

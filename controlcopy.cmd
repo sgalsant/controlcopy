@@ -157,19 +157,34 @@ function Read-CloudLine($st, [string]$line) {
     return "$($j.level): $text"
 }
 
+function Test-PortReserved([string]$err) { return ($err -match '53682' -and $err -match 'forbidden|permission') }
+
+# Orden que aparta el puerto de rclone. winnat (red de Hyper-V, WSL y Docker) solo se reinicia si estaba en marcha.
+function Get-PortFix([bool]$winnat) {
+    $sys = '%SystemRoot%\System32\'
+    $fix = $sys + 'netsh.exe int ipv4 add excludedportrange protocol=tcp startport=53682 numberofports=1'
+    if ($winnat) { $fix = "${sys}net.exe stop winnat <nul & $fix & ${sys}net.exe start winnat <nul" }
+    return '/d /c "' + $fix + '"'
+}
+
+function Test-PortFree {
+    $l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 53682)
+    try { $l.Start(); return $true } catch { return $false } finally { $l.Stop() }
+}
+
 # Explica por que ha fallado el inicio de sesion. rclone siempre usa el puerto 53682.
 function Get-ConnectHelp([string]$err) {
-    if ($err -match '53682' -and $err -match 'forbidden|permission') {
+    if (Test-PortReserved $err) {
         return @"
 Windows tiene reservado el puerto 53682, que hace falta para iniciar sesión. Suele pasar con Hyper-V, WSL o Docker.
 
-Para liberarlo, cierra las máquinas virtuales, abre «Símbolo del sistema» como administrador y ejecuta estas tres líneas:
+Para liberarlo a mano, cierra las máquinas virtuales, abre «Símbolo del sistema» como administrador y ejecuta estas tres líneas:
 
 net stop winnat
 netsh int ipv4 add excludedportrange protocol=tcp startport=53682 numberofports=1
 net start winnat
 
-Después vuelve a pulsar Conectar. (Pulsa Ctrl+C para copiar este mensaje.)
+Después vuelve a pulsar Conectar. Si no funciona, reinicia el ordenador y repítelo. (Pulsa Ctrl+C para copiar este mensaje.)
 "@
     }
     if ($err -match '53682') {
@@ -306,7 +321,7 @@ try {
     $app = @{ Phase = 'idle'; Proc = $null; Task = $null; St = $null; Pausing = $false; Asking = $false
               Src = ''; Dst = ''; Total = 0.0; Need = 0.0; Files = 0; NeedFiles = 0
               Cloud = $false; Net = $false; Base = 0.0; BaseFiles = 0; Best = 0.0; Skip = $false; Outage = $false
-              Mode = 'pc'; Texts = @{ pc = ''; cloud = '' }; After = ''; Web = $null; Token = ''; Asked = $false; DeepFor = ''
+              Mode = 'pc'; Texts = @{ pc = ''; cloud = '' }; After = ''; Web = $null; Token = ''; Asked = $false; DeepFor = ''; Fix = $null
               Tries = 0; Missing = 0; Until = $null; Queue = (New-Object Collections.ArrayList)
               Log = $null; Samples = (New-Object Collections.ArrayList) }
     $timer = New-Object Windows.Threading.DispatcherTimer
@@ -659,7 +674,7 @@ try {
             }
             if ($code -ne 0 -or -not $app.Token) {
                 Stop-All 'No se ha podido conectar con OneDrive.' 'Copiar'
-                [void](Show-Msg (Get-ConnectHelp $err) 'OK' 'Warning')
+                if (Test-PortReserved $err) { Request-PortFix } else { [void](Show-Msg (Get-ConnectHelp $err) 'OK' 'Warning') }
                 return
             }
             # Pregunta a OneDrive cual es la unidad principal de la cuenta
@@ -741,6 +756,43 @@ try {
         $app.Missing = [math]::Max($bad, 1); $app.Outage = $st.Net
         $app.Until = (Get-Date).AddSeconds($wait); $app.Phase = 'wait'
         $timer.Start()
+    }
+
+    $portHelp = Get-ConnectHelp 'port 53682 forbidden'
+
+    # Ofrece liberar el puerto como administrador y despues sigue con el inicio de sesion
+    function Request-PortFix {
+        $r = Show-Msg "Windows tiene reservado el puerto que hace falta para iniciar sesión (53682). Suele pasar con Hyper-V, WSL o Docker.`n`nControlCopy puede apartarlo para que no vuelva a ocurrir. Windows te pedirá permiso de administrador.`n`nLas máquinas virtuales, WSL y Docker pueden quedarse un momento sin red: guarda antes tu trabajo en ellos.`n`n¿Quieres arreglarlo ahora?" 'YesNo' 'Question'
+        if ($r -ne 'Yes') { return }
+        $svc = Get-Service winnat -ErrorAction SilentlyContinue
+        $on = [bool]($svc -and $svc.Status -eq 'Running')
+        try {
+            $app.Fix = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList (Get-PortFix $on) -Verb RunAs -WindowStyle Hidden -PassThru
+        } catch {
+            $ui.LblStatus.Text = 'No se ha liberado el puerto: falta el permiso de administrador.'
+            [void](Show-Msg $portHelp 'OK' 'Warning')
+            return
+        }
+        Show-Busy 'Liberando el puerto…' ''
+        $ui.BtnPause.IsEnabled = $false
+        $app.Until = (Get-Date).AddSeconds(60)
+        $app.Phase = 'fixport'
+        $timer.Start()
+    }
+
+    function Complete-PortFix {
+        $done = $true
+        try { $done = $app.Fix.HasExited } catch { }
+        if (-not $done -and (Get-Date) -lt $app.Until) { return }
+        $timer.Stop()
+        $app.Fix = $null
+        if (Test-PortFree) {
+            Stop-All 'Puerto liberado.' 'Copiar'
+            Start-Cloud $app.After
+            return
+        }
+        Stop-All 'No se ha podido liberar el puerto.' 'Copiar'
+        [void](Show-Msg $portHelp 'OK' 'Warning')
     }
 
     # Descarga de rclone y consulta de la unidad: tareas de red sin proceso
@@ -978,6 +1030,7 @@ try {
                 else { $ui.LblFile.Text = 'Puede que estén abiertos en otro programa.' }
                 return
             }
+            if ($app.Phase -eq 'fixport') { Complete-PortFix; return }
             if ($app.Phase -eq 'download' -or $app.Phase -eq 'drive') {
                 if ($app.Task.IsCompleted) { Complete-Web; return }
                 if ($app.Phase -eq 'download' -and (Test-Path -LiteralPath $rcZip)) {
@@ -1065,7 +1118,7 @@ try {
         $app.Asking = $true
         $timer.Stop()
         $r = 'Yes'   # una verificacion se puede cortar sin preguntar
-        try { if ($app.Phase -notin 'verify', 'cloudcheck', 'connect', 'download', 'drive') { $r = Show-Msg "La copia está en marcha. Si cierras, podrás continuar otro día donde la dejaste.`n`n¿Quieres pausarla y cerrar?" 'YesNo' 'Question' } }
+        try { if ($app.Phase -notin 'verify', 'cloudcheck', 'connect', 'download', 'drive', 'fixport') { $r = Show-Msg "La copia está en marcha. Si cierras, podrás continuar otro día donde la dejaste.`n`n¿Quieres pausarla y cerrar?" 'YesNo' 'Question' } }
         finally { $app.Asking = $false }
         if ($r -ne 'Yes') { $timer.Start(); return }
         if ($app.Phase -ne 'idle') {
