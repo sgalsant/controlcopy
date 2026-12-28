@@ -1,8 +1,8 @@
 @echo off
-rem  Copia segura: ventana para copiar carpetas con robocopy (incluido en Windows).
+rem  winrobocopy: ventana para copiar carpetas con robocopy (incluido en Windows).
 rem  Doble clic para abrirla. No instala nada y no borra archivos.
-set "COPIA_SELF=%~f0"
-start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -Command "$t=[IO.File]::ReadAllText($env:COPIA_SELF); Invoke-Expression $t.Substring($t.LastIndexOf('#=INICIO=#'))"
+set "WINROBOCOPY_SELF=%~f0"
+start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -Command "$t=[IO.File]::ReadAllText($env:WINROBOCOPY_SELF); Invoke-Expression $t.Substring($t.LastIndexOf('#=INICIO=#'))"
 exit /b
 #=INICIO=#
 $ErrorActionPreference = 'Stop'
@@ -142,11 +142,11 @@ try {
 
     $canAwake = $false
     try {
-        Add-Type -Namespace CopiaSegura -Name Energia -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f); [System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern bool GetProcessIoCounters(System.IntPtr h, [System.Runtime.InteropServices.Out] ulong[] c);'
+        Add-Type -Namespace WinRobocopy -Name Energia -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f); [System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern bool GetProcessIoCounters(System.IntPtr h, [System.Runtime.InteropServices.Out] ulong[] c);'
         $canAwake = $true
     } catch { }
 
-    $dataDir = Join-Path $env:LOCALAPPDATA 'CopiaSegura'
+    $dataDir = Join-Path $env:LOCALAPPDATA 'winrobocopy'
     [void][IO.Directory]::CreateDirectory($dataDir)
     $cfgFile = Join-Path $dataDir 'config.json'
     $logFile = Join-Path $dataDir 'registro.txt'
@@ -154,7 +154,7 @@ try {
     $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Copia segura" Width="680" SizeToContent="Height" ResizeMode="CanMinimize"
+        Title="winrobocopy" Width="680" SizeToContent="Height" ResizeMode="CanMinimize"
         WindowStartupLocation="CenterScreen" Background="#F5F7FA" FontFamily="Segoe UI" FontSize="14">
   <Window.Resources>
     <Style TargetType="Button">
@@ -167,7 +167,7 @@ try {
     </Style>
   </Window.Resources>
   <StackPanel Margin="24,20,24,22">
-    <TextBlock Text="Copia segura" FontSize="24" FontWeight="SemiBold" Foreground="#1B2A3A"/>
+    <TextBlock Text="winrobocopy" FontSize="24" FontWeight="SemiBold" Foreground="#1B2A3A"/>
     <TextBlock Text="Puedes pausar o cerrar cuando quieras: al continuar, se salta lo ya copiado."
                Foreground="#51606F" Margin="0,2,0,18" TextWrapping="Wrap"/>
 
@@ -223,14 +223,14 @@ try {
     $timer.Interval = [TimeSpan]::FromMilliseconds(250)
 
     function Show-Msg([string]$text, [string]$buttons = 'OK', [string]$icon = 'Information') {
-        return [Windows.MessageBox]::Show($win, $text, 'Copia segura', $buttons, $icon)
+        return [Windows.MessageBox]::Show($win, $text, 'winrobocopy', $buttons, $icon)
     }
 
     function Set-Awake([bool]$on) {
         if (-not $canAwake) { return }
         $f = [uint32]2147483648                 # ES_CONTINUOUS
         if ($on) { $f = [uint32]2147483649 }    # + ES_SYSTEM_REQUIRED
-        [void][CopiaSegura.Energia]::SetThreadExecutionState($f)
+        [void][WinRobocopy.Energia]::SetThreadExecutionState($f)
     }
 
     function Set-Busy([bool]$busy) {
@@ -344,7 +344,7 @@ try {
         # Lo que robocopy ha escrito de verdad: avanza tambien a mitad de los archivos grandes
         try {
             $io = New-Object 'uint64[]' 6
-            if ([CopiaSegura.Energia]::GetProcessIoCounters($app.Proc.Handle, $io)) { $cur = [math]::Max($cur, [double]$io[4]) }
+            if ([WinRobocopy.Energia]::GetProcessIoCounters($app.Proc.Handle, $io)) { $cur = [math]::Max($cur, [double]$io[4]) }
         } catch { }
         $cur = [math]::Min($app.Base + $cur, $app.Need)
         if ($cur -gt $app.Best) { $app.Best = $cur; $st.CloudErrors = 0 }
@@ -574,6 +574,6 @@ try {
 catch {
     try {
         Add-Type -AssemblyName System.Windows.Forms
-        [void][Windows.Forms.MessageBox]::Show("No se ha podido abrir la ventana.`n`n$_", 'Copia segura')
+        [void][Windows.Forms.MessageBox]::Show("No se ha podido abrir la ventana.`n`n$_", 'winrobocopy')
     } catch { }
 }
