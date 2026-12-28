@@ -157,6 +157,27 @@ function Read-CloudLine($st, [string]$line) {
     return "$($j.level): $text"
 }
 
+# Explica por que ha fallado el inicio de sesion. rclone siempre usa el puerto 53682.
+function Get-ConnectHelp([string]$err) {
+    if ($err -match '53682' -and $err -match 'forbidden|permission') {
+        return @"
+Windows tiene reservado el puerto 53682, que hace falta para iniciar sesión. Suele pasar con Hyper-V, WSL o Docker.
+
+Para liberarlo, cierra las máquinas virtuales, abre «Símbolo del sistema» como administrador y ejecuta estas tres líneas:
+
+net stop winnat
+netsh int ipv4 add excludedportrange protocol=tcp startport=53682 numberofports=1
+net start winnat
+
+Después vuelve a pulsar Conectar. (Pulsa Ctrl+C para copiar este mensaje.)
+"@
+    }
+    if ($err -match '53682') {
+        return "Otro programa está usando el puerto 53682, que hace falta para iniciar sesión. Puede ser otro inicio de sesión de rclone sin terminar.`n`nReinicia el ordenador y vuelve a intentarlo.`n`n$err"
+    }
+    return "No se ha completado el inicio de sesión.`n`nSi es una cuenta de trabajo o de estudios, puede que el administrador tenga que autorizar rclone.`n`n$err"
+}
+
 # Resume el resultado de "rclone check --combined"
 function Read-Combined([string]$file) {
     $c = @{ Same = 0; Missing = 0; Different = 0; Unread = 0; Live = 0; List = (New-Object Collections.ArrayList) }
@@ -638,7 +659,7 @@ try {
             }
             if ($code -ne 0 -or -not $app.Token) {
                 Stop-All 'No se ha podido conectar con OneDrive.' 'Copiar'
-                [void](Show-Msg "No se ha completado el inicio de sesión.`n`nSi es una cuenta de trabajo o de estudios, puede que el administrador tenga que autorizar rclone.`n`n$err" 'OK' 'Warning')
+                [void](Show-Msg (Get-ConnectHelp $err) 'OK' 'Warning')
                 return
             }
             # Pregunta a OneDrive cual es la unidad principal de la cuenta

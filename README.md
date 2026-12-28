@@ -70,6 +70,18 @@ El programa descarga rclone de su [página oficial en GitHub](https://github.com
 - **Fotos de iPhone con vídeo (Live Photos, `.heic`):** OneDrive entrega la foto sin el vídeo, así que no se pueden comparar y se vuelven a descargar en cada copia.
 - **No copia** los permisos ni los atributos de los archivos, solo su contenido y sus fechas.
 
+## Si no puedes iniciar sesión
+
+Si aparece un error con el **puerto 53682**, Windows lo tiene reservado; suele pasar con Hyper-V, WSL o Docker. Cierra las máquinas virtuales, abre **Símbolo del sistema** como administrador y ejecuta:
+
+```bat
+net stop winnat
+netsh int ipv4 add excludedportrange protocol=tcp startport=53682 numberofports=1
+net start winnat
+```
+
+Después vuelve a pulsar **Conectar**.
+
 ## Archivos que guarda
 
 En `%LOCALAPPDATA%\ControlCopy`:
