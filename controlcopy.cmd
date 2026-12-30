@@ -162,6 +162,7 @@ function Read-CloudLine($st, [string]$line) {
         $st.LastError = $text
         if ($text -match 'not enough space|no space left|remaining disk space') { $st.Full = $true }
         if ($text -match "invalid_grant|couldn't fetch token|empty token|InvalidAuthenticationToken|token expired") { $st.Auth = $true }
+        if ($text -match 'Too Many Requests|activityLimitReached|serviceNotAvailable|error 50[0234]\b|HTTP error (429|50[0234])|Service Unavailable|Bad Gateway') { $st.Busy = $true }
         if ($text -match 'dial tcp|no such host|timeout|connection (was|reset|refused)|forcibly closed|unreachable|TLS handshake|unexpected EOF') { $st.Net = $true }
     }
     return "$($j.level): $text"
@@ -231,7 +232,18 @@ try {
 
     $canAwake = $false
     try {
-        Add-Type -Namespace ControlCopy -Name Energia -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f); [System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern bool GetProcessIoCounters(System.IntPtr h, [System.Runtime.InteropServices.Out] ulong[] c);'
+        Add-Type -Namespace ControlCopy -Name Energia -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f); [System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern bool GetProcessIoCounters(System.IntPtr h, [System.Runtime.InteropServices.Out] ulong[] c);
+            // Siguiente linea util de rclone. Escribe varias por archivo y leerlas todas desde PowerShell lo frenaria.
+            public static System.Threading.Tasks.Task<string> Next(System.IO.TextReader r) {
+                return System.Threading.Tasks.Task.Run(() => {
+                    string l;
+                    while ((l = r.ReadLine()) != null) {
+                        bool debug = l.StartsWith("{") ? l.Contains("\"level\":\"debug\"") : l.Contains(" DEBUG ");
+                        if (!debug || l.Contains("Too many requests. Trying")) return l;
+                    }
+                    return null;
+                });
+            }'
         $canAwake = $true
     } catch { }
 
@@ -331,7 +343,7 @@ try {
     $app = @{ Phase = 'idle'; Proc = $null; Task = $null; St = $null; Pausing = $false; Asking = $false
               Src = ''; Dst = ''; Total = 0.0; Need = 0.0; Files = 0; NeedFiles = 0
               Cloud = $false; Net = $false; Base = 0.0; BaseFiles = 0; Best = 0.0; Skip = $false; Outage = $false
-              Mode = 'pc'; Texts = @{ pc = ''; cloud = '' }; After = ''; Web = $null; Token = ''; Asked = $false; DeepFor = ''; Fix = $null
+              Mode = 'pc'; Texts = @{ pc = ''; cloud = '' }; After = ''; Web = $null; Token = ''; Asked = $false; DeepFor = ''; DeepArgs = ''; First = $null; FirstCode = 0; FirstNoHash = 0; Fix = $null
               Tries = 0; Missing = 0; Until = $null; Queue = (New-Object Collections.ArrayList)
               Log = $null; Samples = (New-Object Collections.ArrayList) }
     $timer = New-Object Windows.Threading.DispatcherTimer
@@ -545,6 +557,11 @@ try {
 
     # ---------- Copia directa desde la nube con rclone ----------
 
+    function Read-Next {
+        if ($canAwake -and $app.Phase -like 'cloud*') { return [ControlCopy.Energia]::Next($app.Reader) }
+        return $app.Reader.ReadLineAsync()
+    }
+
     function Start-Rclone([string]$phase, [string]$arguments, [bool]$readOut) {
         $psi = New-Object Diagnostics.ProcessStartInfo
         $psi.FileName = $rcExe
@@ -557,11 +574,11 @@ try {
         else { $psi.RedirectStandardError = $true; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8 }
         $proc = [Diagnostics.Process]::Start($psi)
         if ($phase -eq 'list') { return $proc }
-        $app.St = @{ Stats = $null; Checked = $false; LastError = ''; Full = $false; Auth = $false; Net = $false; NoHash = 0; Slow = [datetime]::MinValue }
+        $app.St = @{ Stats = $null; Checked = $false; LastError = ''; Full = $false; Auth = $false; Net = $false; Busy = $false; NoHash = 0; Slow = [datetime]::MinValue; Mark = $null }
         $app.Phase = $phase
         $app.Proc = $proc
         if ($readOut) { $app.Reader = $proc.StandardOutput } else { $app.Reader = $proc.StandardError }
-        $app.Task = $app.Reader.ReadLineAsync()
+        $app.Task = Read-Next
         $timer.Start()
     }
 
@@ -617,26 +634,36 @@ try {
         $app.Tries = 0; $app.Asked = $false; $app.Cloud = $false
         if ($phase -eq 'verify') {
             Show-Busy 'Comparando el contenido con la nube…' ''
-            Remove-Item -LiteralPath $rcList -ErrorAction SilentlyContinue
-            Start-Rclone 'cloudcheck' ('check ' + (Get-CloudArgs) + ' --one-way --combined ' + (ConvertTo-Arg $rcList) + ' --log-level NOTICE --stats-log-level NOTICE') $false
+            $app.First = $null
+            Start-CloudCheck $false
         } else { Start-CloudCopy }
     }
 
     function Get-CloudArgs {
         $a = (ConvertTo-Arg ('onedrive:' + $app.Src)) + ' ' + (ConvertTo-Arg $app.Dst) + ' --use-json-log --stats 1s --modify-window 2s --retries 1 --low-level-retries 10 --timeout 60s --checkers 16'
         # El almacen personal no se puede leer desde fuera y haria fallar la copia de todo OneDrive
-        if (-not $app.Src) { $a += ' --exclude "/Personal Vault/**" --exclude "/Almacén personal/**"' }
+        if (-not $app.Src) { $a += ' --filter "- /Personal Vault/**" --filter "- /Almacén personal/**"' }
         return $a
+    }
+
+    # $live: solo las fotos de iPhone (Live Photos), sin mirar el tamano porque OneDrive anuncia tambien el del video
+    function Start-CloudCheck([bool]$live) {
+        Remove-Item -LiteralPath $rcList -ErrorAction SilentlyContinue
+        $extra = ''
+        if ($live) { $extra = ' --ignore-size --ignore-case --filter "+ *.heic" --filter "- *"' }
+        Start-Rclone 'cloudcheck' ('check ' + (Get-CloudArgs) + $extra + ' --one-way --combined ' + (ConvertTo-Arg $rcList) + ' --log-level NOTICE --stats-log-level NOTICE') $false
     }
 
     function Start-CloudCopy {
         Show-Busy 'Comparando la nube con el destino…' 'Con muchos archivos puede tardar unos minutos.' 'Pausar'
         $app.Samples.Clear()
         # Primero compara todo (para saber el total) y mezcla grandes y pequenos para aprovechar la conexion
-        # Tras una verificacion con contenido distinto, compara el contenido y no solo tamano y fecha
-        $deep = ''
-        if ($app.DeepFor -eq "$($app.Src)|$($app.Dst)") { $deep = ' --checksum' }
-        Start-Rclone 'cloud' ('copy ' + (Get-CloudArgs) + $deep + ' --log-level DEBUG --check-first --order-by size,mixed,25 --transfers 16 --inplace --create-empty-src-dirs') $false
+        # Sin mirar el tamano: las fotos de iPhone (Live Photos) nunca coinciden y se bajarian otra vez en cada copia.
+        # Un archivo a medias se detecta por la fecha, que solo se pone al terminarlo.
+        # Tras una verificacion con contenido distinto, compara el contenido
+        $deep = ' --ignore-size'
+        if ($app.DeepFor -eq "$($app.Src)|$($app.Dst)") { $deep = $app.DeepArgs }
+        Start-Rclone 'cloud' ('copy ' + (Get-CloudArgs) + $deep + ' --log-level ' + $(if ($canAwake) { 'DEBUG' } else { 'INFO' }) + ' --check-first --order-by size,mixed,25 --transfers 16 --inplace --create-empty-src-dirs') $false
     }
 
     function Update-Cloud {
@@ -662,6 +689,14 @@ try {
             $info += '  ·  {0}/s  ·  quedan {1}' -f (Format-Size $rate), (Format-Time (($total - $cur) / $rate))
         }
         $ui.LblInfo.Text = $info
+        # Una linea por minuto en el registro, para saber despues por que ha ido lenta
+        $slow = $now -lt $app.St.Slow
+        if (-not $app.St.Mark) { $app.St.Mark = @($now, $cur, [double]$s.transfers) }
+        $secs = ($now - $app.St.Mark[0]).TotalSeconds
+        if ($secs -ge 60) {
+            $app.Log.WriteLine(('ritmo: {0:HH:mm}  {1:N1} %  {2}/s  {3:N1} archivos/s{4}' -f $now, $pct, (Format-Size (($cur - $app.St.Mark[1]) / $secs)), (([double]$s.transfers - $app.St.Mark[2]) / $secs), $(if ($slow) { '  OneDrive limita la velocidad' })))
+            $app.St.Mark = @($now, $cur, [double]$s.transfers)
+        }
         $ui.LblFile.Text = (@($s.transferring | Where-Object { $_ } | Select-Object -First 3 | ForEach-Object { [IO.Path]::GetFileName($_.name) }) -join '  ·  ')
         if ($app.St.Full -and -not $app.Skip) { $app.Skip = $true; try { $app.Proc.Kill() } catch { } }
         if (-not $app.Asked) {
@@ -714,15 +749,35 @@ try {
         if ($app.Phase -eq 'cloudcheck') {
             $c = Read-Combined $rcList
             Remove-Item -LiteralPath $rcList -ErrorAction SilentlyContinue
+            if ($app.First) {
+                # Segunda pasada: si el contenido de unas fotos coincide, las que no coinciden estan mal
+                $two = $c; $c = $app.First; $app.First = $null
+                $hash = $st.NoHash -eq 0
+                $st.NoHash = $app.FirstNoHash
+                if ($two.Same -gt 0 -and $hash -and $two.Unread -eq 0 -and -not $st.Net -and -not $st.Busy) {
+                    $c.Same += $two.Same; $c.Different += $two.Live; $c.Live = 0
+                    $c.List = @($c.List | Where-Object { $_ -notlike 'Foto de iPhone*' }) + @($two.List | ForEach-Object { $_ -replace '^Foto de iPhone, no se puede comparar:', 'Distinto:' })
+                }
+                # Con diferencias rclone siempre termina con error; sin ellas, un error es un fallo de verdad
+                elseif ($code -eq 0 -or $two.Live -gt 0) { $code = $app.FirstCode }
+            } elseif ($c.Live -gt 0 -and $c.Unread -eq 0 -and -not $st.Net -and -not $st.Busy) {
+                $app.First = $c; $app.FirstCode = $code; $app.FirstNoHash = $st.NoHash
+                Start-CloudCheck $true
+                return
+            }
             foreach ($l in $c.List) { $app.Log.WriteLine($l) }
             $left = $c.Missing + $c.Different
             $app.DeepFor = ''
-            if ($c.Different -gt 0) { $app.DeepFor = "$($app.Src)|$($app.Dst)" }
+            if ($c.Different -gt 0) {
+                $app.DeepFor = "$($app.Src)|$($app.Dst)"
+                $app.DeepArgs = ' --checksum'
+                if ($st.NoHash -eq 0) { $app.DeepArgs += ' --ignore-size' }    # sin repetir las fotos de iPhone que estan bien
+            }
             $all = $c.Same + $c.Live + $left + $c.Unread
             $ui.Bar.Value = 0; $ui.LblPct.Text = ''
             if ($all -gt 0) { $ui.Bar.Value = 100 * ($c.Same + $c.Live) / $all; $ui.LblPct.Text = '{0:N1} %' -f ([math]::Floor($ui.Bar.Value * 10) / 10) }
             $ui.LblInfo.Text = '{0:N0} de {1:N0} archivos están en el destino' -f ($c.Same + $c.Live), $all
-            if ($c.Unread -gt 0 -or $st.Net -or ($code -ne 0 -and $left -eq 0 -and $c.Live -eq 0)) {
+            if ($c.Unread -gt 0 -or $st.Net -or $st.Busy -or ($code -ne 0 -and $left -eq 0 -and $c.Live -eq 0)) {
                 Stop-All 'La verificación no se ha podido completar.' 'Continuar'
                 $ui.LblFile.Text = 'Comprueba la conexión y vuelve a pulsar Verificar. El detalle está en «Ver registro».'
             } elseif ($left -gt 0) {
@@ -754,17 +809,18 @@ try {
             $ui.LblFile.Text = 'Se ha comprobado cada archivo al copiarlo. Los que ya estaban no se han tocado.'
             return
         }
-        if ($st.Net -and $n -gt 0) { $app.Tries = 0 }
+        $out = $st.Net -or $st.Busy    # sin conexion u OneDrive saturado: se resuelve esperando
+        if ($out -and $n -gt 0) { $app.Tries = 0 }
         $app.Tries++
         $max = 3; $wait = 10
-        if ($st.Net) { $max = 20; $wait = [math]::Min(300, 30 * $app.Tries) }
+        if ($out) { $max = 20; $wait = [math]::Min(300, 30 * $app.Tries) }
         if ($app.Tries -gt $max) {
             Stop-All 'Ha terminado, pero algunos archivos no se han copiado.' 'Copiar faltantes'
             $ui.LblInfo.Text = $st.LastError
             $ui.LblFile.Text = 'Pulsa «Copiar faltantes» para reintentarlo. La lista está en «Ver registro».'
             return
         }
-        $app.Missing = [math]::Max($bad, 1); $app.Outage = $st.Net
+        $app.Missing = [math]::Max($bad, 1); $app.Outage = $out
         $app.Until = (Get-Date).AddSeconds($wait); $app.Phase = 'wait'
         $timer.Start()
     }
@@ -1036,7 +1092,8 @@ try {
                 }
                 $ui.LblStatus.Text = 'Archivos que faltan: {0:N0}. Reintento en {1:N0} s…' -f $app.Missing, $s
                 $ui.Bar.IsIndeterminate = $false
-                if ($app.Outage) { $ui.LblFile.Text = 'OneDrive no responde: comprueba la conexión a Internet y que esté abierto.' }
+                if ($app.Outage -and $app.Mode -eq 'cloud') { $ui.LblFile.Text = $(if ($app.St.Busy) { 'OneDrive está saturado o limita la velocidad: hay que esperar un poco.' } else { 'No hay conexión con OneDrive: comprueba Internet.' }) }
+                elseif ($app.Outage) { $ui.LblFile.Text = 'OneDrive no responde: comprueba la conexión a Internet y que esté abierto.' }
                 elseif ($app.Mode -eq 'cloud') { $ui.LblFile.Text = 'El detalle está en «Ver registro».' }
                 else { $ui.LblFile.Text = 'Puede que estén abiertos en otro programa.' }
                 return
@@ -1060,7 +1117,9 @@ try {
                     if ($text) { $app.Log.WriteLine($text) }
                 }
                 elseif ((Read-Line $app.St $line) -and $app.Log) { $app.Log.WriteLine($line.Trim()) }
-                $app.Task = $app.Reader.ReadLineAsync()
+                $app.Task = Read-Next
+                # La siguiente linea suele estar lista enseguida: sin esta espera solo se leeria una por paso
+                if ($app.Phase -like 'cloud*') { [void]$app.Task.Wait(5) }
                 if ((Get-Date) -gt $until) { break }
             }
             if ($app.Log) { $app.Log.Flush() }

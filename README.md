@@ -57,7 +57,7 @@ El programa descarga rclone de su [página oficial en GitHub](https://github.com
 - **Copia varios archivos a la vez:** con robocopy, desde la carpeta de OneDrive, hasta 16, o 4 si pasan de 64 MB; en otras copias, 8 pequeños a la vez y los grandes de uno en uno. Desde la nube, 16.
 - **Avisa si OneDrive limita la velocidad:** ocurre cuando recibe muchas peticiones seguidas. La copia espera lo que pide OneDrive y sigue sola.
 - **No se atasca:** si un archivo falla, sigue con los demás y lo reintenta al final.
-- **Aguanta cortes:** si OneDrive deja de responder, espera y continúa solo.
+- **Aguanta cortes:** si OneDrive deja de responder o está saturado, espera y continúa solo.
 - **Avisa del espacio:** lo comprueba antes de empezar y se detiene si se llena el disco.
 - **Verifica al terminar:** comprueba que están todos los archivos.
 - **Evita la suspensión** del equipo mientras copia.
@@ -68,7 +68,7 @@ El programa descarga rclone de su [página oficial en GitHub](https://github.com
 - **Al pausar,** los archivos a medias empiezan de nuevo, salvo si el destino está en red.
 - **Con robocopy, OneDrive ocupa espacio:** los archivos que descarga se quedan también en tu carpeta de OneDrive. Para recuperarlo, haz clic derecho en la carpeta → **Liberar espacio**. Desde la nube no ocurre.
 - **Desde la nube no se copian** el almacén personal ni los blocs de OneNote.
-- **Fotos de iPhone con vídeo (Live Photos, `.heic`):** OneDrive entrega la foto sin el vídeo, así que no se pueden comparar y se vuelven a descargar en cada copia.
+- **Fotos de iPhone con vídeo (Live Photos, `.heic`):** OneDrive entrega la foto sin el vídeo, así que el vídeo no se copia.
 - **No copia** los permisos ni los atributos de los archivos, solo su contenido y sus fechas.
 
 ## Si no puedes iniciar sesión
@@ -90,7 +90,7 @@ Después vuelve a pulsar **Conectar**.
 En `%LOCALAPPDATA%\ControlCopy`:
 
 - `config.json`: las últimas carpetas elegidas.
-- `registro.txt`: el detalle de la última copia o verificación.
+- `registro.txt`: el detalle de la última copia o verificación. Desde la nube, anota cada minuto la velocidad y si OneDrive la está limitando.
 - `rclone-v1.76.1.exe`: solo si has copiado de la nube.
 - `rclone.conf`: la sesión de OneDrive. **No compartas este archivo.** Se borra con **Desconectar**.
 
