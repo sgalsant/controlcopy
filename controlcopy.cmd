@@ -225,6 +225,315 @@ function Read-Combined([string]$file) {
     return $c
 }
 
+# ---------- Descarga de archivos grandes que se puede retomar ----------
+
+$bigCode = @'
+using System;
+using System.Collections.Generic;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+
+namespace ControlCopy {
+    // Descarga los archivos grandes con "rclone cat --offset" para poder retomarlos a medias.
+    // Lo descargado se guarda como "nombre.xxxxxxxx.parcial" y solo recibe su nombre cuando el contenido coincide con el de la nube.
+    public class Grandes {
+        class Item { public string Path; public long Size; public DateTime Time; public string Hash; }
+
+        public string Exe, Conf, Scopes, Src, Dst, Min;
+        public string[] Filters = new string[0];
+        public string[] Redo = new string[0];       // hay que bajarlos otra vez aunque parezcan iguales
+        public int Workers = 8, RetrySeconds = 30;
+
+        public long Need, Done;
+        public int Files, DoneFiles, Failed;
+        public volatile bool Listed, Finished, Auth, Full, Waiting;
+        public volatile string LastError = "";
+        public ConcurrentQueue<string> Log = new ConcurrentQueue<string>();
+        long slow;
+        public DateTime Slow { get { return new DateTime(Interlocked.Read(ref slow)); } }
+
+        volatile bool stop;
+        int active;
+        readonly object gate = new object();
+        readonly List<Process> procs = new List<Process>();
+        readonly SortedDictionary<int, string> now = new SortedDictionary<int, string>();
+        readonly ConcurrentQueue<Item> queue = new ConcurrentQueue<Item>();
+        readonly List<Thread> threads = new List<Thread>();
+
+        public string[] Names { get { lock (gate) { string[] r = new string[now.Count]; now.Values.CopyTo(r, 0); return r; } } }
+
+        public void Start() { Run(Main); }
+
+        void Run(ThreadStart f) { Thread t = new Thread(f); t.IsBackground = true; lock (gate) threads.Add(t); t.Start(); }
+
+        // Corta las descargas y espera a que lo recibido quede guardado
+        public void Stop() {
+            stop = true;
+            Process[] p; Thread[] t;
+            lock (gate) { p = procs.ToArray(); t = threads.ToArray(); }
+            foreach (Process x in p) Kill(x);
+            DateTime end = DateTime.UtcNow.AddSeconds(5);
+            foreach (Thread x in t) { double ms = (end - DateTime.UtcNow).TotalMilliseconds; if (ms > 0) x.Join((int)ms); }
+            Clean();
+        }
+
+        static void Kill(Process p) { try { if (!p.HasExited) p.Kill(); } catch { } }
+
+        // Cada descarga usa su copia de la sesion: varias a la vez no pueden escribir en la misma
+        string SlotConf(int slot) { return Conf + "." + slot; }
+        void Clean() { for (int i = 0; i <= Workers; i++) try { File.Delete(SlotConf(i)); } catch { } }
+
+        void Pause(int seconds) {
+            Waiting = true;
+            for (int i = 0; i < seconds * 10 && !stop; i++) Thread.Sleep(100);
+            Waiting = false;
+        }
+
+        void Main() {
+            try {
+                List<Item> list = null;
+                for (int n = 1; list == null && !stop && !Auth; n++) {
+                    list = List();
+                    if (list == null && !stop && !Auth) { if (n > 20) { Failed++; break; } Pause(Math.Min(300, RetrySeconds * n)); }
+                }
+                if (list != null && !stop) {
+                    Dictionary<string, bool> redo = new Dictionary<string, bool>();
+                    foreach (string r in Redo) redo[r] = true;
+                    list.Sort(delegate(Item a, Item b) { return b.Size.CompareTo(a.Size); });
+                    foreach (Item f in list) {
+                        try { if (!redo.ContainsKey(f.Path) && Same(f)) continue; } catch { }
+                        long have = 0;
+                        try { FileInfo p = new FileInfo(Part(f)); if (p.Exists && p.Length <= f.Size) have = p.Length; } catch { }
+                        Need += f.Size - have; Files++;
+                        queue.Enqueue(f);
+                    }
+                }
+                Listed = true;
+                active = Workers;
+                for (int i = 0; i < Workers; i++) { int slot = i; Run(delegate { Work(slot); }); }
+            } catch (Exception e) { Fail(null, e.Message); Listed = true; Finished = true; }
+        }
+
+        void Work(int slot) {
+            try {
+                Item f;
+                while (!stop && !Auth && !Full && queue.TryDequeue(out f)) {
+                    lock (gate) now[slot] = Path.GetFileName(f.Path);
+                    try { One(f, slot); }
+                    catch (Exception e) { if (stop || Full || Auth) Fail(f, e.Message); else Plain(f, slot, e.Message); }
+                    lock (gate) now.Remove(slot);
+                }
+            } finally {
+                if (Interlocked.Decrement(ref active) == 0) { if (!stop) Clean(); Finished = true; }
+            }
+        }
+
+        // Rutas o nombres demasiado largos para guardar el archivo a medias: lo copia rclone de una vez
+        void Plain(Item f, int slot, string why) {
+            Log.Enqueue("aviso: " + f.Path + ": se copia sin poder retomarlo (" + why + ")");
+            StringBuilder err = new StringBuilder();
+            Process p = Launch("copy " + Arg("onedrive:" + Src) + " " + Arg(Dst) + " --files-from-raw - --no-traverse --inplace --retries 1 --modify-window 2s --checksum", slot, f.Path + "\n", err);
+            if (p == null) return;
+            p.StandardOutput.ReadToEnd();
+            if (End(p, err) != 0) { if (!stop) Fail(f, err.ToString()); return; }
+            Interlocked.Add(ref Done, f.Size); Interlocked.Increment(ref DoneFiles);
+            Log.Enqueue("info: " + f.Path + ": copiado y comprobado");
+        }
+
+        void Fail(Item f, string why) {
+            Interlocked.Increment(ref Failed);
+            LastError = (f == null ? "" : f.Path + ": ") + why;
+            Log.Enqueue("error: " + LastError);
+        }
+
+        static string Local(string dst, string path) {
+            // Mismos sustitutos que usa rclone para los caracteres que Windows no admite
+            StringBuilder b = new StringBuilder();
+            foreach (char c in path) b.Append("\"*:<>?\\|".IndexOf(c) >= 0 ? (char)(c + 0xFEE0) : c == '/' ? Path.DirectorySeparatorChar : c);
+            return Path.Combine(dst, b.ToString());
+        }
+
+        string Final(Item f) { return Long(Local(Dst, f.Path)); }
+
+        static string Long(string p) {
+            if (p.Length < 230 || Path.DirectorySeparatorChar != '\\' || p.StartsWith("\\\\?\\")) return p;
+            return p.StartsWith("\\\\") ? "\\\\?\\UNC\\" + p.Substring(2) : "\\\\?\\" + p;
+        }
+
+        // El nombre depende de la version del archivo: si cambia en la nube, no se mezcla con lo descargado antes
+        string Part(Item f) {
+            uint h = 2166136261;
+            foreach (char c in f.Size + "|" + f.Time.Ticks + "|" + f.Hash) h = unchecked((h ^ c) * 16777619);
+            return Final(f) + "." + h.ToString("x8") + ".parcial";
+        }
+
+        bool Same(Item f) {
+            FileInfo i = new FileInfo(Final(f));
+            return i.Exists && i.Length == f.Size && Math.Abs((i.LastWriteTimeUtc - f.Time).TotalSeconds) <= 2;
+        }
+
+        static string Arg(string s) {
+            return "\"" + Regex.Replace(Regex.Replace(s, "(\\\\*)\"", "$1$1\\\""), "(\\\\+)$", "$1$1") + "\"";
+        }
+
+        Process Launch(string args, int slot, string input, StringBuilder err) {
+            if (File.Exists(Conf)) File.Copy(Conf, SlotConf(slot), true);
+            ProcessStartInfo s = new ProcessStartInfo(Exe, args + " --use-json-log --log-level DEBUG --stats 0 --timeout 30s --low-level-retries 10");
+            s.UseShellExecute = false; s.CreateNoWindow = true;
+            s.RedirectStandardOutput = true; s.RedirectStandardError = true; s.RedirectStandardInput = true;
+            s.StandardOutputEncoding = Encoding.UTF8; s.StandardErrorEncoding = Encoding.UTF8;
+            s.EnvironmentVariables["RCLONE_CONFIG"] = SlotConf(slot);
+            s.EnvironmentVariables["RCLONE_ONEDRIVE_ACCESS_SCOPES"] = Scopes;
+            Process p = new Process(); p.StartInfo = s;
+            p.ErrorDataReceived += delegate(object o, DataReceivedEventArgs e) {
+                if (e.Data == null) return;
+                Match m = Regex.Match(e.Data, "Too many requests\\. Trying again in (\\d+) seconds");
+                if (m.Success) {
+                    long t = DateTime.Now.AddSeconds(int.Parse(m.Groups[1].Value) + 15).Ticks;
+                    if (t > Interlocked.Read(ref slow)) Interlocked.Exchange(ref slow, t);
+                }
+                if (Regex.IsMatch(e.Data, "\"level\":\"(error|critical)\"")) lock (err) { err.Length = 0; Match k = Regex.Match(e.Data, "\"msg\":\"((?:[^\"\\\\]|\\\\.)*)\""); err.Append(k.Success ? Regex.Unescape(k.Groups[1].Value) : e.Data); }
+            };
+            lock (gate) { if (stop) return null; p.Start(); procs.Add(p); }
+            p.BeginErrorReadLine();
+            try {
+                if (input != null) { byte[] b = new UTF8Encoding(false).GetBytes(input); p.StandardInput.BaseStream.Write(b, 0, b.Length); }
+                if (!args.StartsWith("hashsum")) p.StandardInput.Close();
+            } catch (IOException) { }
+            return p;
+        }
+
+        int End(Process p, StringBuilder err) {
+            p.WaitForExit();
+            int code = p.ExitCode;
+            lock (gate) procs.Remove(p);
+            p.Dispose();
+            string e; lock (err) e = err.ToString();
+            if (code != 0 && !stop && Regex.IsMatch(e, "invalid_grant|couldn't fetch token|empty token|InvalidAuthenticationToken|token expired")) Auth = true;
+            return code;
+        }
+
+        List<Item> List() {
+            StringBuilder a = new StringBuilder("lsf " + Arg("onedrive:" + Src) + " -R --files-only --format sthp --separator \"|\" --hash quickxor --time-format RFC3339 --checkers 8 --retries 1");
+            foreach (string x in Filters) a.Append(" --filter " + Arg(x));
+            a.Append(" --min-size " + Min);
+            StringBuilder err = new StringBuilder();
+            Process p = Launch(a.ToString(), 0, null, err);
+            if (p == null) return null;
+            List<Item> r = new List<Item>(); string l;
+            while ((l = p.StandardOutput.ReadLine()) != null) {
+                string[] c = l.Split(new char[] { '|' }, 4);
+                if (c.Length < 4) continue;
+                Item f = new Item(); f.Size = long.Parse(c[0], CultureInfo.InvariantCulture); f.Path = c[3];
+                f.Time = DateTimeOffset.Parse(c[1], CultureInfo.InvariantCulture).UtcDateTime;
+                f.Hash = Regex.IsMatch(c[2], "^[0-9a-f]{8,}$") ? c[2] : "";
+                r.Add(f);
+            }
+            int code = End(p, err);
+            if (code == 0) return r;
+            if (code == 3) return new List<Item>();     // la carpeta no existe: ya lo dice la copia principal
+            if (!stop) { LastError = err.ToString(); Log.Enqueue("error: " + LastError); }
+            return null;
+        }
+
+        void One(Item f, int slot) {
+            string final = Final(f), part = Part(f);
+            Directory.CreateDirectory(Path.GetDirectoryName(final));
+            // Restos de versiones anteriores de este mismo archivo
+            foreach (string old in Directory.GetFiles(Path.GetDirectoryName(final), "*.parcial"))
+                if (old != part && old.Length == part.Length && old.StartsWith(final + ".") && Regex.IsMatch(old, "\\.[0-9a-f]{8}\\.parcial$")) File.Delete(old);
+            int tries = 0, wrong = 0;
+            while (!stop) {
+                long have = File.Exists(part) ? new FileInfo(part).Length : 0;
+                if (have > f.Size) { File.Delete(part); have = 0; }
+                if (have < f.Size) {
+                    if (have > 0) Log.Enqueue("info: " + f.Path + ": retomado en " + (have / 1048576) + " MB de " + (f.Size / 1048576) + " MB");
+                    string why = Fetch(f, part, have, slot);
+                    if (stop) return;
+                    if (Auth || Full) { Fail(f, why); return; }
+                    long got = new FileInfo(part).Length;
+                    if (got < f.Size) {
+                        if (got > have) tries = 0;
+                        tries++;
+                        LastError = f.Path + ": " + why;
+                        Log.Enqueue("aviso: " + LastError);
+                        if (tries > 20) { Fail(f, why); return; }
+                        if (tries > 3 && Regex.IsMatch(why, "^$|itemNotFound|not found|accessDenied|malware")) { Fail(f, why); return; }
+                        Pause(got > have ? 2 : Math.Min(300, RetrySeconds * tries));
+                    }
+                    continue;
+                }
+                if (f.Hash != "") {
+                    string h = HashOf(part, slot);
+                    if (stop) return;
+                    if (h == null) { Fail(f, "no se ha podido comprobar el contenido"); return; }
+                    if (h != f.Hash) {
+                        File.Delete(part);
+                        Log.Enqueue("aviso: " + f.Path + ": el contenido no coincide; se descarga otra vez");
+                        if (++wrong > 1) { Fail(f, "el contenido no coincide con el de la nube"); return; }
+                        Interlocked.Add(ref Need, f.Size);
+                        continue;
+                    }
+                }
+                File.SetLastWriteTimeUtc(part, f.Time);
+                if (File.Exists(final)) File.Delete(final);
+                File.Move(part, final);
+                Interlocked.Increment(ref DoneFiles);
+                Log.Enqueue("info: " + f.Path + ": copiado y comprobado");
+                return;
+            }
+        }
+
+        string Fetch(Item f, string part, long from, int slot) {
+            StringBuilder err = new StringBuilder();
+            string disk = null;
+            using (FileStream o = new FileStream(part, FileMode.Append, FileAccess.Write, FileShare.Read, 1 << 16)) {
+                Process p = Launch("cat " + Arg("onedrive:" + Src) + " --files-from-raw - --no-traverse --retries 1 --offset " + from, slot, f.Path + "\n", err);
+                if (p == null) return "";
+                byte[] b = new byte[1 << 18]; int n;
+                Stream s = p.StandardOutput.BaseStream;
+                long left = f.Size - from;
+                try {
+                    while (left > 0 && (n = s.Read(b, 0, (int)Math.Min(b.Length, left))) > 0) {
+                        try { o.Write(b, 0, n); }
+                        catch (IOException e) {
+                            int c = e.HResult & 0xFFFF;
+                            if (c == 112 || c == 39 || c == 28) Full = true;
+                            disk = e.Message; break;
+                        }
+                        left -= n; Interlocked.Add(ref Done, n);
+                    }
+                } catch (IOException) { }
+                Kill(p);
+                End(p, err);
+            }
+            if (disk != null) return disk;
+            lock (err) return err.ToString();
+        }
+
+        string HashOf(string file, int slot) {
+            StringBuilder err = new StringBuilder();
+            // El contenido va por la entrada: asi no importa como sea el nombre del archivo
+            Process p = Launch("hashsum quickxor -", slot, null, err);
+            if (p == null) return null;
+            try {
+                using (FileStream i = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16))
+                using (Stream o = p.StandardInput.BaseStream) i.CopyTo(o, 1 << 18);
+            } catch (IOException) { }
+            string t = p.StandardOutput.ReadToEnd();
+            End(p, err);
+            Match m = Regex.Match(t, "^\\\\?([0-9a-f]{8,})\\s");
+            return m.Success ? m.Groups[1].Value : null;
+        }
+    }
+}
+'@
+
 # ---------- Programa ----------
 
 try {
@@ -344,6 +653,7 @@ try {
               Src = ''; Dst = ''; Total = 0.0; Need = 0.0; Files = 0; NeedFiles = 0
               Cloud = $false; Net = $false; Base = 0.0; BaseFiles = 0; Best = 0.0; Skip = $false; Outage = $false
               Mode = 'pc'; Texts = @{ pc = ''; cloud = '' }; After = ''; Web = $null; Token = ''; Asked = $false; DeepFor = ''; DeepArgs = ''; First = $null; FirstCode = 0; FirstNoHash = 0; Fix = $null
+              Big = $null; Bad = @(); MainCode = 0
               Tries = 0; Missing = 0; Until = $null; Queue = (New-Object Collections.ArrayList)
               Log = $null; Samples = (New-Object Collections.ArrayList) }
     $timer = New-Object Windows.Threading.DispatcherTimer
@@ -440,6 +750,7 @@ try {
 
     function Stop-All([string]$status, [string]$button) {
         $timer.Stop()
+        Stop-Big
         $app.Phase = 'idle'
         if ($app.Log) { $app.Log.WriteLine("--- $status"); $app.Log.Dispose(); $app.Log = $null }
         $ui.Bar.IsIndeterminate = $false
@@ -577,6 +888,7 @@ try {
         $app.St = @{ Stats = $null; Checked = $false; LastError = ''; Full = $false; Auth = $false; Net = $false; Busy = $false; NoHash = 0; Slow = [datetime]::MinValue; Mark = $null }
         $app.Phase = $phase
         $app.Proc = $proc
+        $app.Skip = $false
         if ($readOut) { $app.Reader = $proc.StandardOutput } else { $app.Reader = $proc.StandardError }
         $app.Task = Read-Next
         $timer.Start()
@@ -631,7 +943,7 @@ try {
         Save-Config
         $app.Log = New-Object IO.StreamWriter($logFile, $false, (New-Object Text.UTF8Encoding($true)))
         $app.Log.WriteLine("Inicio: $(Get-Date)`r`nOrigen: OneDrive (nube): /$($app.Src)`r`nDestino: $($app.Dst)`r`n")
-        $app.Tries = 0; $app.Asked = $false; $app.Cloud = $false
+        $app.Tries = 0; $app.Asked = $false; $app.Cloud = $false; $app.Big = $null
         if ($phase -eq 'verify') {
             Show-Busy 'Comparando el contenido con la nube…' ''
             $app.First = $null
@@ -654,24 +966,76 @@ try {
         Start-Rclone 'cloudcheck' ('check ' + (Get-CloudArgs) + $extra + ' --one-way --combined ' + (ConvertTo-Arg $rcList) + ' --log-level NOTICE --stats-log-level NOTICE') $false
     }
 
+    # Los archivos de 20 MB o mas van aparte, para poder retomarlos a medias
+    $bigMin = 20971520
+
+    function Start-Big {
+        try { if (-not ('ControlCopy.Grandes' -as [type])) { Add-Type -TypeDefinition $bigCode } } catch { return }
+        $b = New-Object ControlCopy.Grandes
+        $b.Exe = $rcExe; $b.Conf = $rcConf; $b.Scopes = $rcScopes; $b.Src = $app.Src; $b.Dst = $app.Dst; $b.Min = "${bigMin}B"
+        if (-not $app.Src) { $b.Filters = [string[]]('- /Personal Vault/**', '- /Almacén personal/**') }
+        if ($app.DeepFor -eq "$($app.Src)|$($app.Dst)") { $b.Redo = [string[]]$app.Bad }
+        $app.Big = $b
+        $b.Start()
+    }
+
+    function Sync-Big {
+        if (-not $app.Big) { return }
+        $l = ''
+        while ($app.Big.Log.TryDequeue([ref]$l)) { if ($app.Log) { $app.Log.WriteLine($l) } }
+        if ($app.St -and $app.St.ContainsKey('Auth')) {
+            if ($app.Big.Full) { $app.St.Full = $true }
+            if ($app.Big.Auth) { $app.St.Auth = $true }
+            if ($app.Big.Slow -gt $app.St.Slow) { $app.St.Slow = $app.Big.Slow }
+        }
+    }
+
+    # Lo pequeno ha terminado: espera a los grandes y despues sigue en Complete-Cloud
+    function Wait-Big([int]$code) {
+        $app.MainCode = $code; $app.Phase = 'grandes'
+        $timer.Start()
+    }
+
+    # Copias de la sesion que hayan quedado de un cierre inesperado
+    function Clear-Slots { Get-ChildItem -LiteralPath $dataDir -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^rclone\.conf\.\d+$' } | Remove-Item -ErrorAction SilentlyContinue }
+
+    function Stop-Big {
+        if (-not $app.Big) { return }
+        $app.Big.Stop()
+        Sync-Big
+        $app.Big = $null
+    }
+
     function Start-CloudCopy {
         Show-Busy 'Comparando la nube con el destino…' 'Con muchos archivos puede tardar unos minutos.' 'Pausar'
         $app.Samples.Clear()
+        if (-not $app.Big) { Start-Big }
         # Primero compara todo (para saber el total) y mezcla grandes y pequenos para aprovechar la conexion
         # Sin mirar el tamano: las fotos de iPhone (Live Photos) nunca coinciden y se bajarian otra vez en cada copia.
         # Un archivo a medias se detecta por la fecha, que solo se pone al terminarlo.
         # Tras una verificacion con contenido distinto, compara el contenido
         $deep = ' --ignore-size'
         if ($app.DeepFor -eq "$($app.Src)|$($app.Dst)") { $deep = $app.DeepArgs }
+        if ($app.Big) { $deep += " --max-size $($bigMin - 1)B" }
         Start-Rclone 'cloud' ('copy ' + (Get-CloudArgs) + $deep + ' --log-level ' + $(if ($canAwake) { 'DEBUG' } else { 'INFO' }) + ' --check-first --order-by size,mixed,25 --transfers 16 --inplace --create-empty-src-dirs') $false
     }
 
     function Update-Cloud {
-        $s = $app.St.Stats
-        if (-not $s) { return }
+        $s = $app.St.Stats; $big = $app.Big
+        $alone = $app.Phase -eq 'grandes'    # ya solo quedan archivos grandes
+        if (-not $s) {
+            if (-not $alone) { return }
+            $s = @{ bytes = 0; totalBytes = 0; transfers = 0; totalTransfers = 0; transferring = @() }
+        }
         if ($app.Phase -eq 'cloudcheck') { $ui.LblInfo.Text = '{0:N0} archivos comparados' -f $s.checks; return }
-        if (-not $app.St.Checked) { $ui.LblInfo.Text = '{0:N0} elementos encontrados en la nube' -f $s.listed; return }
+        if (-not $app.St.Checked -and -not $alone) { $ui.LblInfo.Text = '{0:N0} elementos encontrados en la nube' -f $s.listed; return }
         $cur = [double]$s.bytes; $total = [double]$s.totalBytes
+        $n = [double]$s.transfers; $all = [double]$s.totalTransfers
+        $names = @($s.transferring | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFileName($_.name) })
+        if ($big) {
+            $cur += $big.Done; $total += $big.Need; $n += $big.DoneFiles; $all += $big.Files
+            $names = @($big.Names) + $names
+        }
         $pct = 0.0
         if ($total -gt 0) { $pct = [math]::Min(99.9, 100 * $cur / $total) }
         $ui.Bar.IsIndeterminate = $false
@@ -679,10 +1043,11 @@ try {
         $ui.LblPct.Text = '{0:N1} %' -f ([math]::Floor($pct * 10) / 10)
         $ui.LblStatus.Text = 'Copiando directamente de la nube…'
         if ((Get-Date) -lt $app.St.Slow) { $ui.LblStatus.Text = 'OneDrive está limitando la velocidad. Sigue solo…' }
+        elseif ($alone -and $big.Waiting) { $ui.LblStatus.Text = 'OneDrive no responde. Se volverá a intentar solo…' }
         $now = Get-Date
         [void]$app.Samples.Add(@($now, $cur))
         while ($app.Samples.Count -gt 2 -and ($now - $app.Samples[0][0]).TotalSeconds -gt 60) { $app.Samples.RemoveAt(0) }
-        $info = '{0} de {1}  ·  {2:N0} de {3:N0} archivos' -f (Format-Size $cur), (Format-Size $total), [double]$s.transfers, [double]$s.totalTransfers
+        $info = '{0} de {1}  ·  {2:N0} de {3:N0} archivos' -f (Format-Size $cur), (Format-Size $total), $n, $all
         $secs = ($now - $app.Samples[0][0]).TotalSeconds
         if ($secs -ge 5 -and $cur -gt $app.Samples[0][1]) {
             $rate = ($cur - $app.Samples[0][1]) / $secs
@@ -691,17 +1056,17 @@ try {
         $ui.LblInfo.Text = $info
         # Una linea por minuto en el registro, para saber despues por que ha ido lenta
         $slow = $now -lt $app.St.Slow
-        if (-not $app.St.Mark) { $app.St.Mark = @($now, $cur, [double]$s.transfers) }
+        if (-not $app.St.Mark) { $app.St.Mark = @($now, $cur, $n) }
         $secs = ($now - $app.St.Mark[0]).TotalSeconds
         if ($secs -ge 60) {
-            $app.Log.WriteLine(('ritmo: {0:HH:mm}  {1:N1} %  {2}/s  {3:N1} archivos/s{4}' -f $now, $pct, (Format-Size (($cur - $app.St.Mark[1]) / $secs)), (([double]$s.transfers - $app.St.Mark[2]) / $secs), $(if ($slow) { '  OneDrive limita la velocidad' })))
-            $app.St.Mark = @($now, $cur, [double]$s.transfers)
+            $app.Log.WriteLine(('ritmo: {0:HH:mm}  {1:N1} %  {2}/s  {3:N1} archivos/s{4}' -f $now, $pct, (Format-Size (($cur - $app.St.Mark[1]) / $secs)), (($n - $app.St.Mark[2]) / $secs), $(if ($slow) { '  OneDrive limita la velocidad' })))
+            $app.St.Mark = @($now, $cur, $n)
         }
-        $ui.LblFile.Text = (@($s.transferring | Where-Object { $_ } | Select-Object -First 3 | ForEach-Object { [IO.Path]::GetFileName($_.name) }) -join '  ·  ')
-        if ($app.St.Full -and -not $app.Skip) { $app.Skip = $true; try { $app.Proc.Kill() } catch { } }
-        if (-not $app.Asked) {
+        $ui.LblFile.Text = (@($names | Select-Object -First 3) -join '  ·  ')
+        if (($app.St.Full -or $app.St.Auth) -and $app.Proc -and -not $app.Skip) { $app.Skip = $true; try { $app.Proc.Kill() } catch { } }
+        if (-not $app.Asked -and (-not $big -or $big.Listed)) {
             $app.Asked = $true
-            $app.Need = $total
+            $app.Need = $total - $cur
             $timer.Stop()
             $go = Test-Space
             $timer.Start()
@@ -769,6 +1134,7 @@ try {
             $left = $c.Missing + $c.Different
             $app.DeepFor = ''
             if ($c.Different -gt 0) {
+                $app.Bad = @($c.List | Where-Object { $_ -like 'Distinto: *' } | ForEach-Object { $_.Substring(10) })
                 $app.DeepFor = "$($app.Src)|$($app.Dst)"
                 $app.DeepArgs = ' --checksum'
                 if ($st.NoHash -eq 0) { $app.DeepArgs += ' --ignore-size' }    # sin repetir las fotos de iPhone que estan bien
@@ -801,6 +1167,15 @@ try {
         }
         $n = 0; $b = 0.0; $bad = 0
         if ($st.Stats) { $n = [double]$st.Stats.transfers; $b = [double]$st.Stats.bytes; $bad = [double]$st.Stats.errors }
+        $big = $app.Big
+        if ($big -and $big.Finished) {
+            Sync-Big
+            $n += $big.DoneFiles; $b += $big.Done
+            if ($big.Failed -gt 0) {
+                $bad += $big.Failed; $code = 1; $st.LastError = $big.LastError
+                Stop-Big    # se vuelve a crear en el siguiente intento
+            }
+        } elseif ($big -and $code -eq 0) { Wait-Big $code; return }
         if ($code -eq 0) {
             $app.DeepFor = ''
             Stop-All 'Copia completa y verificada.' 'Copiar'
@@ -815,6 +1190,7 @@ try {
         $max = 3; $wait = 10
         if ($out) { $max = 20; $wait = [math]::Min(300, 30 * $app.Tries) }
         if ($app.Tries -gt $max) {
+            if ($app.Big -and -not $app.Big.Finished) { Wait-Big $code; return }
             Stop-All 'Ha terminado, pero algunos archivos no se han copiado.' 'Copiar faltantes'
             $ui.LblInfo.Text = $st.LastError
             $ui.LblFile.Text = 'Pulsa «Copiar faltantes» para reintentarlo. La lista está en «Ver registro».'
@@ -1084,6 +1460,7 @@ try {
     $timer.Add_Tick({
         try {
             if ($app.Phase -eq 'wait') {
+                Sync-Big
                 $s = [math]::Ceiling(($app.Until - (Get-Date)).TotalSeconds)
                 if ($s -le 0) {
                     $app.Samples.Clear()
@@ -1099,6 +1476,13 @@ try {
                 return
             }
             if ($app.Phase -eq 'fixport') { Complete-PortFix; return }
+            if ($app.Phase -eq 'grandes') {
+                $end = $app.Big.Finished
+                Sync-Big
+                $app.Log.Flush()
+                if ($end) { $timer.Stop(); $app.Phase = 'cloud'; Complete-Cloud $app.MainCode } else { Update-Cloud }
+                return
+            }
             if ($app.Phase -eq 'download' -or $app.Phase -eq 'drive') {
                 if ($app.Task.IsCompleted) { Complete-Web; return }
                 if ($app.Phase -eq 'download' -and (Test-Path -LiteralPath $rcZip)) {
@@ -1122,6 +1506,7 @@ try {
                 if ($app.Phase -like 'cloud*') { [void]$app.Task.Wait(5) }
                 if ((Get-Date) -gt $until) { break }
             }
+            if ($app.Phase -eq 'cloud') { Sync-Big }
             if ($app.Log) { $app.Log.Flush() }
             if (($app.Phase -eq 'small' -or $app.Phase -eq 'large') -and -not $app.Pausing) { Update-Progress }
             if ($app.Phase -like 'cloud*' -and -not $app.Pausing) { Update-Cloud }
@@ -1137,7 +1522,7 @@ try {
         $app.Pausing = $true
         $ui.BtnPause.IsEnabled = $false
         if ($app.Phase -eq 'download' -or $app.Phase -eq 'drive') { try { $app.Web.CancelAsync() } catch { }; return }
-        if ($app.Phase -eq 'wait') { Stop-All 'En pausa. Pulsa Continuar cuando quieras.' 'Continuar'; return }
+        if ($app.Phase -eq 'wait' -or $app.Phase -eq 'grandes') { Stop-All 'En pausa. Pulsa Continuar cuando quieras.' 'Continuar'; return }
         $ui.LblStatus.Text = 'Pausando…'
         try { $app.Proc.Kill() } catch { }
     }
@@ -1153,6 +1538,7 @@ try {
         try {
             if (Test-Path -LiteralPath $rcConf) {
                 Remove-Item -LiteralPath $rcConf
+                Clear-Slots
                 $ui.LblStatus.Text = 'Desconectado. La sesión guardada en este ordenador se ha borrado.'
                 Update-Mode
             } else { Start-Cloud '' }
@@ -1208,6 +1594,8 @@ try {
             if ($c.mode -eq 'cloud') { $ui.RadCloud.IsChecked = $true }
         } catch { }
     } elseif ($env:OneDrive) { $ui.TxtSrc.Text = $env:OneDrive }
+
+    if (-not (Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($rcExe)) -ErrorAction SilentlyContinue)) { Clear-Slots }
 
     [void]$win.ShowDialog()
 }

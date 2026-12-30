@@ -54,7 +54,8 @@ El programa descarga rclone de su [página oficial en GitHub](https://github.com
 
 ## Qué hace por ti
 
-- **Copia varios archivos a la vez:** con robocopy, desde la carpeta de OneDrive, hasta 16, o 4 si pasan de 64 MB; en otras copias, 8 pequeños a la vez y los grandes de uno en uno. Desde la nube, 16.
+- **Copia varios archivos a la vez:** con robocopy, desde la carpeta de OneDrive, hasta 16, o 4 si pasan de 64 MB; en otras copias, 8 pequeños a la vez y los grandes de uno en uno. Desde la nube, 16, y aparte hasta 8 de 20 MB o más.
+- **Retoma los vídeos a medias:** desde la nube, un archivo de 20 MB o más sigue donde se quedó, aunque cierres el programa.
 - **Avisa si OneDrive limita la velocidad:** ocurre cuando recibe muchas peticiones seguidas. La copia espera lo que pide OneDrive y sigue sola.
 - **No se atasca:** si un archivo falla, sigue con los demás y lo reintenta al final.
 - **Aguanta cortes:** si OneDrive deja de responder o está saturado, espera y continúa solo.
@@ -65,7 +66,8 @@ El programa descarga rclone de su [página oficial en GitHub](https://github.com
 ## Ten en cuenta
 
 - **No borra nada, pero sí reemplaza:** si un archivo ya existe en el destino y es distinto, lo sustituye por el del origen, aunque el del destino sea más reciente.
-- **Al pausar,** los archivos a medias empiezan de nuevo, salvo si el destino está en red.
+- **Al pausar una copia desde este ordenador,** los archivos a medias empiezan de nuevo, salvo si el destino está en red. Desde la nube, solo los de menos de 20 MB.
+- **Archivos `.parcial`:** son vídeos y otros archivos grandes a medio descargar. No los borres si quieres retomarlos; desaparecen al completarse.
 - **Con robocopy, OneDrive ocupa espacio:** los archivos que descarga se quedan también en tu carpeta de OneDrive. Para recuperarlo, haz clic derecho en la carpeta → **Liberar espacio**. Desde la nube no ocurre.
 - **Desde la nube no se copian** el almacén personal ni los blocs de OneNote.
 - **Fotos de iPhone con vídeo (Live Photos, `.heic`):** OneDrive entrega la foto sin el vídeo, así que el vídeo no se copia.
